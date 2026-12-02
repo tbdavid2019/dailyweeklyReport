@@ -219,7 +219,8 @@ export async function jiraLookup(env: Env, authors: Iterable<number>) {
 
   return (author: number, issue: string): Promise<JiraIssue | null> => {
     const origin = origins.get(author);
-    const auth = personal.has(author) ? personal.get(author) : origin === environmentOrigin ? shared : null;
+    const usesSharedOrigin = origin === globalOrigin || origin === environmentOrigin;
+    const auth = personal.has(author) ? personal.get(author) : usesSharedOrigin ? shared : null;
     if (!origin || !auth || !ticketPattern.test(issue)) return Promise.resolve(null);
     const cacheKey = `${origin} ${auth} ${issue}`;
     const cached = cache.get(cacheKey);

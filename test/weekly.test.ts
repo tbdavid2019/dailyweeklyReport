@@ -262,7 +262,8 @@ test('personal Jira credentials are encrypted, origin-bound, and only use shared
   assert.equal(requests.length, 1);
   await removeJira(env, peer.id);
   assert.deepEqual(await jiraStatus(env, peer.id), { configured: false });
-  const sharedLookup = await jiraLookup(env, [peer.id]);
+  await saveGlobalJiraUrl(env, 'https://jira.example');
+  const sharedLookup = await jiraLookup({ ...env, JIRA_BASE_URL: undefined }, [peer.id]);
   assert.equal(await sharedLookup(peer.id, 'OPS-1'), null);
   assert.deepEqual(requests, ['pat@jira.example:personal-token', 'shared@jira.example:shared-token'].map(credential => ({
     origin: 'https://jira.example', authorization: `Basic ${Buffer.from(credential).toString('base64')}`, redirect: 'error',
