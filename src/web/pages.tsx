@@ -6,7 +6,7 @@ import type { PageLocale } from './locale';
 import { workbenchHref, workbenchPaths, type WorkbenchPath } from './routes';
 
 function Document({ title, locale, children }: { title: string; locale: PageLocale; children: JSX.Element }) {
-  return <>{raw('<!DOCTYPE html>')}<html lang={locale.language}><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>{title} | Daily Report Agents</title><link rel="stylesheet" href="/styles.css" /><script src="/client.js" type="module"></script></head><body>{children}</body></html></>;
+  return <>{raw('<!DOCTYPE html>')}<html lang={locale.language}><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>{title} | Daily Report Agents</title><link rel="stylesheet" href="/styles.css?v=20261202" /><script src="/client.js?v=20261202" type="module"></script></head><body>{children}</body></html></>;
 }
 
 function translate(locale: PageLocale, zh: string, en: string): string {
