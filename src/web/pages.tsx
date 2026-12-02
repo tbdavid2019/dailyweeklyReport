@@ -14,7 +14,7 @@ function translate(locale: PageLocale, zh: string, en: string): string {
 }
 
 /*!
- * Lucide Languages, Circle User Round and Key Round icons
+ * Lucide Languages, Circle User Round, Key Round and Code Xml icons
  * Copyright (c) 2026 Lucide Icons and Contributors
  *
  * Permission to use, copy, modify, and/or distribute this software for any
@@ -29,12 +29,23 @@ function translate(locale: PageLocale, zh: string, en: string): string {
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
-function Icon({ name }: { name: 'languages' | 'account' | 'key' }) {
-  return <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{name === 'languages'
-    ? <><path d="m5 8 6 6" /><path d="m4 14 6-6 2-3" /><path d="M2 5h12" /><path d="M7 2h1" /><path d="m22 22-5-10-5 10" /><path d="M14 18h6" /></>
-    : name === 'account'
-      ? <><path d="M17.925 20.056a6 6 0 0 0-11.851.001" /><circle cx="12" cy="11" r="4" /><circle cx="12" cy="12" r="10" /></>
-      : <><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></>}</svg>;
+function Icon({ name }: { name: 'languages' | 'account' | 'key' | 'code' }) {
+  let glyph: JSX.Element;
+  switch (name) {
+    case 'languages':
+      glyph = <><path d="m5 8 6 6" /><path d="m4 14 6-6 2-3" /><path d="M2 5h12" /><path d="M7 2h1" /><path d="m22 22-5-10-5 10" /><path d="M14 18h6" /></>;
+      break;
+    case 'account':
+      glyph = <><path d="M17.925 20.056a6 6 0 0 0-11.851.001" /><circle cx="12" cy="11" r="4" /><circle cx="12" cy="12" r="10" /></>;
+      break;
+    case 'key':
+      glyph = <><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></>;
+      break;
+    case 'code':
+      glyph = <><path d="m18 16 4-4-4-4" /><path d="m6 8-4 4 4 4" /><path d="m14.5 4-5 16" /></>;
+      break;
+  }
+  return <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{glyph}</svg>;
 }
 
 function CompanyMark({ name, logoUrl }: Branding) {
@@ -120,7 +131,7 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
     <main id="main" tabindex={-1}>
       {view === workbenchPaths.daily ? <section id="daily" aria-labelledby="daily-heading"><div class="page-heading"><h1 id="daily-heading">{en ? 'Daily report matrix' : '日報矩陣'}</h1><div class="actions"><button type="button" id="export" disabled>{en ? 'Export to Excel' : '匯出 Excel'}</button><button type="button" id="today-report" class="primary" hidden>{en ? 'Write today’s report' : '填寫今日日報'}</button></div></div>
         <form id="daily-filter" class="toolbar"><label>{en ? 'Start date' : '開始日期'}<input type="date" name="start" required /></label><label>{en ? 'End date' : '結束日期'}<input type="date" name="end" required /></label><label>{en ? 'Project' : '專案'}<select name="project"><option value="">{en ? 'All projects' : '全部專案'}</option></select></label><button>{en ? 'Apply filters' : '套用篩選'}</button></form>
-        <details class="daily-help">
+        <details class="daily-help" open>
           <summary>{en ? 'Submit by email or API' : '用回信或 API 填報'}</summary>
           <ol>
             <li>{en ? 'Reply to the reminder from your registered email address. Above the quoted message, describe the work you completed on the date shown in the reminder. For example, “Fixed the sign-in timeout (APP-123) and verified the fix.” The reply-to address identifies the report date, even if you reply later.' : '用登記信箱按提醒信的「回覆」，在引用原信上方寫提醒信所列日期完成的工作。例如「修正登入逾時（APP-123），已通過測試」。即使晚幾天回信，系統仍會依回覆地址判定日報日期。'}</li>
@@ -134,7 +145,18 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
         <div id="matrix" class="matrix-scroll" role="region" aria-label={en ? 'Daily report matrix. Scroll to view more dates.' : '日報矩陣，可捲動查看其他日期'} tabindex={0}></div>
       </section> : null}
       {view === workbenchPaths.weekly ? <section id="weekly" aria-labelledby="weekly-heading"><div class="page-heading"><h1 id="weekly-heading">{en ? 'Team weekly reports' : '小組週報'}</h1></div><form id="weekly-filter" class="toolbar"><label>{en ? 'Reporting week (Monday)' : '回報週（週一）'}<input name="week" type="date" required /></label><button class="primary">{en ? 'View report' : '查詢'}</button></form><p id="weekly-feedback" class="feedback" role="status"></p><div id="weekly-content"></div><div id="weekly-editor"></div></section> : null}
-      {view === workbenchPaths.personal ? <section id="personal" aria-labelledby="personal-heading"><div class="page-heading"><h1 id="personal-heading">{personal}</h1><div class="actions"><a class="with-icon" data-workbench-link={workbenchPaths.devices} href={href(workbenchPaths.devices)}><Icon name="key" />{devices}</a><a data-workbench-link={workbenchPaths.tokens} href={href(workbenchPaths.tokens)}>{tokenTitle}</a></div></div><div id="personal-content"></div></section> : null}
+      {view === workbenchPaths.personal ? <section id="personal" aria-labelledby="personal-heading">
+        <div class="page-heading"><h1 id="personal-heading">{personal}</h1></div>
+        <nav class="settings-links" aria-label={en ? 'Sign-in and API settings' : '登入與 API 設定'}>
+          <a data-workbench-link={workbenchPaths.devices} href={href(workbenchPaths.devices)} aria-labelledby="passkey-link-label" aria-describedby="passkey-link-help">
+            <Icon name="key" /><span><strong id="passkey-link-label">{devices}</strong><small id="passkey-link-help">{en ? 'Set up Passkey sign-in and manage your devices.' : '設定 Passkey 登入、管理裝置。'}</small></span>
+          </a>
+          <a data-workbench-link={workbenchPaths.tokens} href={href(workbenchPaths.tokens)} aria-labelledby="token-link-label" aria-describedby="token-link-help">
+            <Icon name="code" /><span><strong id="token-link-label">{tokenTitle}</strong><small id="token-link-help">{en ? 'Let your tools submit your daily reports.' : '讓你的工具代交日報。'}</small></span>
+          </a>
+        </nav>
+        <div id="personal-content"></div>
+      </section> : null}
       {view === workbenchPaths.tokens ? <section id="api-tokens" aria-labelledby="token-heading"><div class="page-heading"><h1 id="token-heading">{tokenTitle}</h1>{backToSettings}</div><div id="token-content" class="panel"></div></section> : null}
       {view === workbenchPaths.devices ? <section id="devices" aria-labelledby="devices-heading"><div class="page-heading"><h1 id="devices-heading">{devices}</h1>{backToSettings}</div><div id="device-content" class="panel">
         <form id="passkey-create" class="form-grid" hidden>

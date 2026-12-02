@@ -96,6 +96,18 @@ test('duplicate unverified deliveries persist once and only the signed-in owner 
   assert.equal(await env.DB.prepare('SELECT confirmation_hash FROM inbound_mail').first('confirmation_hash'), null);
 });
 
+test('unverified mail cannot exceed five outstanding confirmations for one account', async t => {
+  const env = { ...await database(t), ...company };
+  await env.DB.prepare(`INSERT INTO users (id, name, email) VALUES (1, 'Author', ?)` ).bind(sender).run();
+  for (let index = 1; index <= 6; index++) {
+    const mime = `From: ${sender}\r\nTo: report@reports.example\r\nMessage-ID: <${index}@relay.example>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nWork ${index}`;
+    await receiveMail({ from: 'forwarder@relay.example', to: 'report@reports.example', headers: new Headers(),
+      rawSize: Buffer.byteLength(mime), raw: new Response(mime).body } as ForwardableEmailMessage, env);
+  }
+  assert.equal(await env.DB.prepare('SELECT count(*) AS count FROM inbound_mail').first('count'), 5);
+  assert.equal(await env.DB.prepare("SELECT count(*) AS count FROM notifications WHERE stage = 'confirm'").first('count'), 5);
+});
+
 test('a transient model failure retries the persisted message and replays without a second write', async t => {
   const env = { ...await database(t), ...company, LLM_BASE_URL: 'https://llm.example/v1', LLM_API_KEY: 'token', LLM_MODEL: 'model' };
   await env.DB.prepare(`INSERT INTO users (id, name, email) VALUES (1, 'Author', ?)` ).bind(sender).run();
@@ -194,6 +206,18 @@ test('a third-day preview groups projects by recipient and omits received report
   assert.match(escalations.find(notice => notice.recipient === 'manager@company.example')!.mail.text, /Alpha\n- Beta\n\nZulu\n- Alpha$/);
   assert.match(escalations.find(notice => notice.recipient === 'owner@company.example')!.mail.text, /Assigned\n- Directed$/);
   assert.equal((await env.DB.prepare('SELECT count(*) AS count FROM notifications').first<{ count: number }>())?.count, 0);
+});
+
+test('expired processing mail at the attempt limit is failed and receives a receipt', async t => {
+  const env = await database(t);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO users (id, name, email) VALUES (1, 'Author', ?)` ).bind(sender),
+    env.DB.prepare(`INSERT INTO inbound_mail (id, user_id, mail_key, received_date, received_at, raw_content, status, confirmation_recipient, next_attempt_at, attempts)
+      VALUES (1, 1, 'stuck', '2026-02-06', '2026-02-06T10:00:00Z', 'body', 'processing', ?, '2000-01-01T00:00:00Z', 8)`).bind(sender),
+  ]);
+  await processInbound(env);
+  assert.equal(await env.DB.prepare('SELECT status FROM inbound_mail WHERE id = 1').first('status'), 'failed');
+  assert.equal(await env.DB.prepare("SELECT count(*) AS count FROM notifications WHERE stage = 'receipt'").first('count'), 1);
 });
 
 test('parallel drains claim a notification once and preserve an interrupted outcome without resending', async t => {

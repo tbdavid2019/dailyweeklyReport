@@ -4,6 +4,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { addDays, businessDate, importCalendar, isDate, localInstant, weekStart } from '../src/calendar';
 import type { Env } from '../src/env';
+import { setOrg, setUser } from '../src/organization';
 import { applyIntents, getMatrix, listLeave, listReportRevisions, readRaw, saveLeave, saveReport, type Actor } from '../src/reports';
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
@@ -91,6 +92,28 @@ test('calendar dates use civil time across UTC boundaries and DST changes', () =
   assert.equal(isDate('2026-02-29'), false);
   assert.equal(weekStart('2026-01-01'), '2025-12-29');
 });
+test('concurrent PM demotions cannot remove the final active PM', async t => {
+  const { db, env, pm } = fixtures(t);
+  const other = { id: 5, name: 'otherpm', email: 'otherpm@example.com', role: 'Engineering', is_pm: 1, display_timezone: null } satisfies Actor;
+  db.prepare('INSERT INTO users(id, name, email, role, is_pm) VALUES (?, ?, ?, ?, 1)')
+    .run(other.id, other.name, other.email, other.role);
+  const updates = await Promise.allSettled([
+    setUser(env, pm, { name: other.name, email: other.email, role: other.role, isActive: false, isPm: true }, other.id),
+    setUser(env, other, { name: pm.name, email: pm.email, role: pm.role, isActive: false, isPm: true }, pm.id),
+  ]);
+  assert.equal(updates.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM users WHERE is_active = 1 AND is_pm = 1').get()?.count, 1);
+});
+test('project escalation email is preserved when omitted and cleared only explicitly', async t => {
+  const { db, env, pm } = fixtures(t);
+  db.prepare("INSERT INTO projects(id, name, escalation_email) VALUES (1, 'Alpha', 'lead@example.com')").run();
+  const preserved = await setOrg(env, pm, 'project', { name: 'Alpha renamed' }, 1) as { escalation_email: string };
+  assert.equal(preserved.escalation_email, 'lead@example.com');
+  const cleared = await setOrg(env, pm, 'project', { name: 'Alpha renamed', escalationEmail: null }, 1) as { escalation_email: string | null };
+  assert.equal(cleared.escalation_email, null);
+});
+
+
 
 function officialCsv(calendarYear: number, revised = false): string {
   const lines = ['\uFEFF西元日期,星期,是否放假,備註'];

@@ -31,11 +31,20 @@ export async function setUser(env: Env, actor: Actor, input: Input, id?: number)
     if (id === actor.id && (active === 0 || pm === 0)) throw new AppError(400, '請由另一位大 PM 變更你的管理權限。');
     const [updated] = await env.DB.batch([
       env.DB.prepare(`UPDATE users SET name = ?, email = ?, role = ?, is_active = COALESCE(?,is_active),
-        is_pm = COALESCE(?,is_pm) WHERE id = ? RETURNING ${rosterFields}`).bind(name, email, role, active, pm, id),
-      env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND (email <> ? OR ? = 0)`).bind(id, email, active),
-      env.DB.prepare(`UPDATE api_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL AND ? = 0`).bind(id, active),
+        is_pm = COALESCE(?,is_pm) WHERE id = ? AND
+        ((COALESCE(?,is_active) = 1 AND COALESCE(?,is_pm) = 1) OR
+          EXISTS (SELECT 1 FROM users WHERE is_pm = 1 AND is_active = 1 AND id <> ?))
+        RETURNING ${rosterFields}`).bind(name, email, role, active, pm, id, active, pm, id),
+      env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND (email <> ? OR ? = 0)
+        AND EXISTS (SELECT 1 FROM users WHERE id = ? AND email = ? AND is_active = COALESCE(?,is_active))`).bind(id, email, active, id, email, active),
+      env.DB.prepare(`UPDATE api_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL AND ? = 0
+        AND EXISTS (SELECT 1 FROM users WHERE id = ? AND is_active = 0)`).bind(id, active, id),
     ]);
-    if (!updated.results[0]) throw new AppError(404, '找不到人員。');
+    if (!updated.results[0]) {
+      const exists = await env.DB.prepare('SELECT 1 FROM users WHERE id = ?').bind(id).first();
+      if (!exists) throw new AppError(404, '找不到人員。');
+      throw new AppError(409, '至少需保留一位啟用中的大 PM。');
+    }
     return updated.results[0];
   } catch (error) {
     if (error instanceof Error && error.message.includes('UNIQUE constraint failed: users.email')) {
@@ -80,10 +89,12 @@ export async function setOrg(env: Env, actor: Actor, kind: 'unit' | 'team' | 'pr
     statement = env.DB.prepare('INSERT INTO teams(name,unit_id) VALUES (?,?) RETURNING id,name,unit_id')
       .bind(name, integer(input.unitId, '單位'));
   } else {
+    const hasEscalationEmail = Object.hasOwn(input, 'escalationEmail');
     const escalationEmail = input.escalationEmail ? emailAddress(input.escalationEmail) : null;
     statement = id === undefined
       ? env.DB.prepare('INSERT INTO projects(name,escalation_email) VALUES (?,?) RETURNING id,name,escalation_email').bind(name, escalationEmail)
-      : env.DB.prepare('UPDATE projects SET name = ?, escalation_email = ? WHERE id = ? RETURNING id,name,escalation_email').bind(name, escalationEmail, id);
+      : env.DB.prepare(`UPDATE projects SET name = ?, escalation_email = CASE WHEN ? THEN ? ELSE escalation_email END
+        WHERE id = ? RETURNING id,name,escalation_email`).bind(name, Number(hasEscalationEmail), escalationEmail, id);
   }
   try {
     const row = await statement.first();

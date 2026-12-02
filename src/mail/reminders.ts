@@ -185,11 +185,13 @@ function plan(env: Env, config: Settings, slot: ReminderSlot, missing: MissingRe
 
 async function enqueueReminders(env: Env, config: Settings, today: string) {
   if (!config.enabled_from || config.enabled_from > today) return;
-  const days = await calendarUntil(env, today, config.enabled_from);
-  const slots = reminderSlots(days);
+  const catchupFrom = addDays(today, -14);
+  const scanFrom = config.enabled_from > catchupFrom ? config.enabled_from : catchupFrom;
+  const days = await calendarUntil(env, today, addDays(scanFrom, -7));
+  const slots = reminderSlots(days).filter(slot => slot.scheduledDate >= scanFrom);
   const queue: D1PreparedStatement[] = [];
   const existing = new Set((await env.DB.prepare(`SELECT DISTINCT stage, report_date FROM notifications
-    WHERE report_date >= ?`).bind(config.enabled_from).all<{ stage: string; report_date: string }>()).results
+    WHERE report_date >= ?`).bind(scanFrom).all<{ stage: string; report_date: string }>()).results
     .map(row => `${row.stage}:${row.report_date}`));
   const unprocessed = slots.filter(slot => slot.scheduledDate === today || !existing.has(`${slot.stage}:${slot.reportDate}`));
   const byDate = await missingReports(env, [...new Set(unprocessed.map(slot => slot.reportDate))]);
@@ -256,10 +258,15 @@ async function drainQueue(env: Env, config: Settings, enabled: boolean) {
     env.DB.prepare(`UPDATE notifications SET status = 'skipped', last_error = '寄送階段已過期'
       WHERE stage IN ('first','second','lead','escalation') AND status IN ('pending','retry') AND due_at < ?`).bind(dayStart),
   ]);
-  const rows = (await env.DB.prepare(`SELECT * FROM notifications WHERE status IN ('pending','retry') AND next_attempt_at <= ?
-    AND due_at <= ? AND (? = 1 OR stage IN ('confirm','receipt'))
-    ORDER BY CASE WHEN stage IN ('confirm','receipt') THEN 0 ELSE 1 END, next_attempt_at, id LIMIT 30`)
-    .bind(at, at, enabled ? 1 : 0).all<QueueRow>()).results;
+  const confirmations = (await env.DB.prepare(`SELECT * FROM notifications WHERE stage IN ('confirm','receipt')
+    AND status IN ('pending','retry') AND next_attempt_at <= ? AND due_at <= ?
+    ORDER BY next_attempt_at, id LIMIT 10`).bind(at, at).all<QueueRow>()).results;
+  const reminders = enabled
+    ? (await env.DB.prepare(`SELECT * FROM notifications WHERE stage NOT IN ('confirm','receipt')
+      AND status IN ('pending','retry') AND next_attempt_at <= ? AND due_at <= ?
+      ORDER BY next_attempt_at, id LIMIT 20`).bind(at, at).all<QueueRow>()).results
+    : [];
+  const rows = [...confirmations, ...reminders];
   for (const row of rows) {
     const mail = await prepareNotice(env, config, row, at, slots);
     if (!mail) {

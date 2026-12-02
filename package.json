@@ -8,7 +8,7 @@
     "test": "tsx --test test/*.test.ts",
     "dev": "npm run build && wrangler dev",
     "db:local": "wrangler d1 execute DB --local --file=schema.sql",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "npm run build && wrangler d1 execute DB --remote --file=schema.sql --yes && wrangler deploy"
   },
   "dependencies": {
     "@simplewebauthn/browser": "13.3.0",

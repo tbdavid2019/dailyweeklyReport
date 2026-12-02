@@ -265,6 +265,7 @@ interface Matrix {
   calendar: { date: string; workday: boolean | null; note: string }[];
   projects: { id: number; name: string }[];
   rows: DailyRow[];
+  jira: Record<string, { title: string | null; status: string | null; dueDate: string | null } | null>;
 }
 function shift(date: string, days: number) {
   const timestamp = new Date(`${date}T00:00:00Z`);
@@ -458,8 +459,18 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
           const open = button('', () => openReport(row, date, cell), 'cell-button');
           open.setAttribute('aria-label', `${row.name} ${date} ${label}${localize('，', ', ')}${cell.canEdit ? t('編修日報') : t('查看摘要')}`);
           open.append(badge);
-          if (summary) open.append(summary);
-          if (!summary && cell.canEdit) open.append(node('span', t('填寫日報'), 'cell-action'));
+          if (summary) {
+            open.append(summary);
+            const keys = new Set(cell.report?.summary_content.match(/\b[A-Z][A-Z0-9_]+-[1-9]\d*\b/g) ?? []);
+            for (const key of keys) {
+              if (!Object.hasOwn(data.jira, key)) continue;
+              const issue = data.jira[key];
+              const details = issue
+                ? [key, issue.title, issue.status, issue.dueDate && `${localize('到期', 'Due')} ${issue.dueDate}`].filter(Boolean).join(' · ')
+                : `${key} · ${localize('無法讀取 Jira', 'Jira unavailable')}`;
+              open.append(node('small', details, 'jira-detail'));
+            }
+          }
           td.append(open);
         } else td.append(badge);
       }
@@ -783,7 +794,7 @@ function setupWeekly(defaultWeek: string, stamp: Stamp) {
 
 interface LeaveRow { business_date: string; minutes: number; version: number }
 interface TokenRow { id: number; label: string; created_at: string; revoked_at: string | null }
-interface JiraStatus { configured: boolean; email?: string }
+interface JiraStatus { configured: boolean; staleCredentials: boolean; email?: string; personalUrl: string | null; effectiveUrl: string | null; source: 'personal' | 'global' | 'environment' | 'unset' }
 
 function setupPersonal(today: string, zone: string, email: string) {
   return () => {
@@ -833,6 +844,8 @@ function setupPersonal(today: string, zone: string, email: string) {
     }), zoneFeedback);
 
     const jiraFeedback = status();
+    const jiraUrl = input('baseUrl', 'url', '', false);
+    jiraUrl.placeholder = 'https://company.atlassian.net';
     const jiraEmail = input('email', 'email', email);
     const jiraToken = input('token', 'password');
     jiraToken.autocomplete = 'new-password';
@@ -848,16 +861,24 @@ function setupPersonal(today: string, zone: string, email: string) {
     async function loadJira(success = '') {
       const jira = await api<JiraStatus>('/api/me/jira');
       const configured = localize(`已設定${jira.email ? `（${jira.email}）` : ''}`, `Configured${jira.email ? ` (${jira.email})` : ''}`);
-      jiraState.textContent = jira.configured ? configured : t('尚未設定個人憑證');
+      const credentialState = jira.staleCredentials ? t('Jira 網址已變更，請重新儲存憑證。') : jira.configured ? configured : t('尚未設定個人憑證');
+      const sourceLabel = { personal: t('個人設定'), global: t('全域預設'), environment: t('環境設定'), unset: t('未設定') }[jira.source];
+      jiraState.textContent = `${credentialState} · ${t('目前使用')}：${jira.effectiveUrl ?? t('未設定')}（${sourceLabel}）`;
+      jiraUrl.value = jira.personalUrl ?? '';
       jiraEmail.value = jira.email ?? email;
-      remove.hidden = !jira.configured;
+      remove.hidden = !jira.configured && !jira.staleCredentials;
       message(jiraFeedback, success);
     }
-    const jira = section(t('Jira 憑證'), jiraState, form([field(t('Jira 帳號信箱'), jiraEmail), field('Jira API Token', jiraToken)], t('儲存憑證'), jiraFeedback, async values => {
+    const jiraUrlForm = form([field(t('個人 Jira Base URL（留空使用預設）'), jiraUrl)], t('儲存 Jira 網址'), jiraFeedback, async ({ baseUrl }) => {
+      await api('/api/me/jira/url', 'PUT', { baseUrl: String(baseUrl).trim() || null });
+      await loadJira(t('Jira 網址已儲存。'));
+    });
+    const credentialsForm = form([field(t('Jira 帳號信箱'), jiraEmail), field('Jira API Token', jiraToken)], t('儲存憑證'), jiraFeedback, async values => {
       await api('/api/me/jira', 'PUT', { email: values.email, token: values.token });
       jiraToken.value = '';
       await loadJira(t('Jira 憑證已儲存。'));
-    }), remove, jiraFeedback);
+    });
+    const jira = section(t('Jira 設定'), jiraState, jiraUrlForm, credentialsForm, remove, jiraFeedback);
 
     const intentFeedback = status();
     const intentResults = node('div');
@@ -890,8 +911,9 @@ function setupTokens(stamp: Stamp) {
   const history = node('div');
   const reveal = node('div', undefined, 'reveal');
   reveal.hidden = true;
-  const create = form([field(t('用途名稱'), input('label', 'text'))], t('建立 Token'), feedback, async ({ label }, element) => {
-    const result = await api<{ token: string }>('/api/me/tokens', 'POST', { label: String(label).trim() });
+  const create = button(t('建立 Token'), () => void run(create, feedback, async () => {
+    const label = `API Token ${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    const result = await api<{ token: string }>('/api/me/tokens', 'POST', { label });
     const secret = input('newToken', 'text', result.token);
     secret.readOnly = true;
     const copy = button(t('複製 Token'), () => void run(copy, feedback, async () => {
@@ -902,16 +924,15 @@ function setupTokens(stamp: Stamp) {
     const dismiss = button(t('關閉 Token'), () => {
       reveal.replaceChildren();
       reveal.hidden = true;
-      element.querySelector('input')?.focus();
+      create.focus();
     });
     reveal.replaceChildren(field(t('新 Token（只顯示這一次）'), secret), copy, dismiss);
     reveal.hidden = false;
     secret.focus();
     secret.select();
-    element.reset();
     await loadTokens();
     message(feedback, t('Token 已建立。請先複製並妥善保存。'));
-  });
+  }), 'primary');
   async function loadTokens() {
     const tokens = await api<TokenRow[]>('/api/me/tokens');
     history.replaceChildren(table([t('用途'), t('建立時間'), t('狀態'), t('操作')], tokens.map(token => {
@@ -1242,13 +1263,31 @@ function setupAdmin(today: string, defaultWeek: string, zone: string, stamp: Sta
     previewForm.append(sendTest);
     const queue = table([t('報表日期'), t('階段'), t('收件人'), t('狀態'), t('處理結果')], data.notifications.map(item => [item.report_date ?? '—', stages[item.stage] ?? item.stage, item.recipient ?? '—', deliveries[item.status] ?? item.status, item.last_error ?? '—']), t('目前沒有待處理或異常寄送紀錄。'));
     const reminders = group('催繳與寄送紀錄', section(t('催繳時程'), node('p', localize(`通知時間使用 ${zone}。`, `Notifications use the ${zone} time zone.`), 'muted'), reminderSettings), section(t('預覽與測試'), previewForm, reminderFeedback, preview), section(t('寄送追蹤'), queue));
-
+    const jiraBaseUrl = input('baseUrl', 'url', '', false);
+    jiraBaseUrl.placeholder = 'https://company.atlassian.net';
+    const jiraSettingsFeedback = status();
+    const jiraSettingsForm = form([field(t('全域 Jira Base URL'), jiraBaseUrl)], t('儲存 Jira 全域預設'), jiraSettingsFeedback, async ({ baseUrl }) => {
+      const result = await api<{ baseUrl: string | null }>('/api/admin/jira', 'PUT', { baseUrl: String(baseUrl).trim() || null });
+      jiraBaseUrl.value = result.baseUrl ?? '';
+      message(jiraSettingsFeedback, t('Jira 全域預設已儲存。'));
+    });
+    const jiraSettingsGroup = group('Jira 全域設定', node('p', t('未設定個人網址的使用者會使用此預設；未設定時沿用環境設定。'), 'muted'), jiraSettingsForm, jiraSettingsFeedback);
+    jiraSettingsGroup.addEventListener('toggle', () => {
+      if (jiraSettingsGroup.open && !jiraBaseUrl.dataset.loaded) {
+        jiraBaseUrl.dataset.loaded = 'yes';
+        message(jiraSettingsFeedback, t('正在讀取…'));
+        void api<{ baseUrl: string | null }>('/api/admin/jira').then(settings => {
+          jiraBaseUrl.value = settings.baseUrl ?? '';
+          message(jiraSettingsFeedback, '');
+        }).catch(error => message(jiraSettingsFeedback, errorText(error), true));
+      }
+    });
     const year = input('year', 'number', today.slice(0, 4));
     Object.assign(year, { min: '2017', max: String(Number(today.slice(0, 4)) + 2), step: '1' });
     const calendar = group('辦公日曆', form([field(t('年份'), year)], t('匯入官方日曆'), feedback, mutation('/api/admin/calendar', 'POST', values => ({ year: Number(values.year) }), t('辦公日曆已匯入。'))),
       node('p', data.missingCalendarDates.length ? localize(`缺少日期：${data.missingCalendarDates.join('、')}`, `Missing dates ${data.missingCalendarDates.join(', ')}`) : t('目前追蹤範圍沒有缺少的日期。'), data.missingCalendarDates.length ? 'feedback error' : 'muted'),
       table([t('年份'), t('匯入時間')], data.calendar.map(item => [String(item.year), stamp(item.imported_at)])));
-    panels.replaceChildren(rosterGroup, organization, assignments, cycle, reminders, calendar);
+    panels.replaceChildren(rosterGroup, organization, assignments, cycle, reminders, jiraSettingsGroup, calendar);
   }
   reload.click();
 }

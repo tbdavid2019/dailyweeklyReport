@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import type { Env } from '../src/env';
-import { jiraLookup, jiraStatus, removeJira, saveJira } from '../src/jira';
+import { globalJiraSettings, jiraIssueKeys, jiraLookup, jiraSettings, jiraStatus, removeJira, saveGlobalJiraUrl, saveJira, savePersonalJiraUrl } from '../src/jira';
 import type { Actor } from '../src/reports';
 import { generateWeekly, getWeekly, listWeekly, runWeekly, saveWeekly, updateCycle } from '../src/weekly';
 
@@ -267,4 +267,38 @@ test('personal Jira credentials are encrypted, origin-bound, and only use shared
   assert.deepEqual(requests, ['pat@jira.example:personal-token', 'shared@jira.example:shared-token'].map(credential => ({
     origin: 'https://jira.example', authorization: `Basic ${Buffer.from(credential).toString('base64')}`, redirect: 'error',
   })));
+});
+test('Jira URL settings resolve personal override, global default, then environment fallback', async t => {
+  assert.deepEqual(jiraIssueKeys('Reviewed EASC-10349 and E2FTRCR-1776; duplicate EASC-10349.'), ['EASC-10349', 'E2FTRCR-1776']);
+  const { env } = fixture(t);
+  assert.deepEqual(await jiraSettings(env, peer.id), {
+    personalUrl: null, effectiveUrl: 'https://jira.example', source: 'environment', configured: false, staleCredentials: false,
+  });
+
+  await saveGlobalJiraUrl(env, 'https://global.atlassian.net/');
+  assert.deepEqual(await globalJiraSettings(env), { baseUrl: 'https://global.atlassian.net' });
+  assert.equal((await jiraSettings(env, peer.id)).effectiveUrl, 'https://global.atlassian.net');
+  assert.equal((await jiraSettings(env, peer.id)).source, 'global');
+  await saveJira(env, peer.id, 'pat@jira.example', 'global-token');
+
+  await savePersonalJiraUrl(env, peer.id, 'https://personal.atlassian.net');
+  const personal = await jiraSettings(env, peer.id);
+  assert.equal(personal.personalUrl, 'https://personal.atlassian.net');
+  assert.equal(personal.effectiveUrl, 'https://personal.atlassian.net');
+  assert.equal(personal.source, 'personal');
+
+  await saveJira(env, peer.id, 'pat@jira.example', 'personal-token');
+  let requestedOrigin = '';
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    requestedOrigin = url.origin;
+    return Response.json({ fields: { summary: 'Issue', status: { name: 'Open' }, duedate: null } });
+  });
+  const lookup = await jiraLookup(env, [peer.id]);
+  assert.equal((await lookup(peer.id, 'OPS-1'))?.title, 'Issue');
+  assert.equal(requestedOrigin, 'https://personal.atlassian.net');
+
+  await savePersonalJiraUrl(env, peer.id, null);
+  assert.equal((await jiraSettings(env, peer.id)).effectiveUrl, 'https://global.atlassian.net');
+  assert.equal((await jiraSettings(env, peer.id)).source, 'global');
+  assert.equal(await (await jiraLookup(env, [peer.id]))(peer.id, 'OPS-1'), null);
 });

@@ -10,7 +10,7 @@ import { applyIntents, getMatrix, listLeave, listReportRevisions, readRaw, saveL
 import { adminOverview, listUsers, requirePm, saveNotificationSettings, setAssignment, setOrg, setUser } from '../organization';
 import { confirmInbound } from '../mail/inbound';
 import { previewReminders, testReminder } from '../mail/reminders';
-import { jiraStatus, removeJira, saveJira } from '../jira';
+import { globalJiraSettings, jiraIssueKeys, jiraLookup, jiraSettings, removeJira, saveGlobalJiraUrl, saveJira, savePersonalJiraUrl, type JiraIssue } from '../jira';
 import { beginPasskeyAuthentication, beginPasskeyRegistration, finishPasskeyAuthentication, finishPasskeyRegistration, listPasskeys, passkeyChallengeAgeSeconds, removePasskey, renamePasskey } from '../passkeys';
 import { generateWeekly, getWeekly, listWeekly, saveWeekly, updateCycle } from '../weekly';
 
@@ -196,13 +196,20 @@ api.delete('/me/tokens/:id', async c => {
 });
 api.get('/me/jira', async c => {
   webSession(c);
-  return c.json(await jiraStatus(c.env, c.get('actor').id));
+  return c.json(await jiraSettings(c.env, c.get('actor').id));
 });
 api.put('/me/jira', async c => {
   webSession(c);
   const input = await json(c);
-  await saveJira(c.env, c.get('actor').id, text(input.email, 'Jira 帳號', 254), text(input.token, 'Jira API Token', 4096));
+  if (Object.hasOwn(input, 'baseUrl')) await savePersonalJiraUrl(c.env, c.get('actor').id, input.baseUrl);
+  const settings = await jiraSettings(c.env, c.get('actor').id);
+  await saveJira(c.env, c.get('actor').id, text(input.email, 'Jira 帳號', 254), text(input.token, 'Jira API Token', 4096), settings.effectiveUrl);
   return c.json({ ok: true });
+});
+api.put('/me/jira/url', async c => {
+  webSession(c);
+  await savePersonalJiraUrl(c.env, c.get('actor').id, (await json(c)).baseUrl);
+  return c.json(await jiraSettings(c.env, c.get('actor').id));
 });
 api.delete('/me/jira', async c => {
   webSession(c);
@@ -224,7 +231,18 @@ api.get('/reports', async c => {
   const start = date(c.req.query('start') || weekStart(end));
   const project = c.req.query('project');
   if (start > end || end > addDays(start, 92)) throw new AppError(400, '日期範圍最多可包含 93 天。');
-  return c.json(await getMatrix(c.env, c.get('actor'), start, end, project ? integer(project, '專案') : undefined));
+  const matrix = await getMatrix(c.env, c.get('actor'), start, end, project ? integer(project, '專案') : undefined);
+  const keys = [...new Set(matrix.rows.flatMap(row => Object.values(row.cells)
+    .flatMap(cell => cell.report ? jiraIssueKeys(cell.report.summary_content) : [])))].slice(0, 20);
+  const jira: Record<string, JiraIssue | null> = {};
+  if (keys.length) {
+    const actorId = c.get('actor').id;
+    const lookup = await jiraLookup(c.env, [actorId]);
+    for (let i = 0; i < keys.length; i += 6) {
+      await Promise.all(keys.slice(i, i + 6).map(async key => { jira[key] = await lookup(actorId, key); }));
+    }
+  }
+  return c.json({ ...matrix, jira });
 });
 api.get('/reports/:id/raw', async c => {
   return c.json(await readRaw(c.env, c.get('actor'), integer(c.req.param('id'), '日報')));
@@ -279,6 +297,8 @@ api.use('/admin/*', async (c, next) => {
   pmSession(c);
   await next();
 });
+api.get('/admin/jira', async c => c.json(await globalJiraSettings(c.env)));
+api.put('/admin/jira', async c => c.json(await saveGlobalJiraUrl(c.env, (await json(c)).baseUrl)));
 api.get('/admin/branding', async c => c.json(await getBranding(c.env)));
 api.put('/admin/branding', async c => c.json(await saveBranding(c.env, await json(c))));
 api.post('/admin/org-units', async c => c.json(await setOrg(c.env, c.get('actor'), 'unit', await json(c)), 201));

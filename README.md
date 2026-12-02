@@ -2,6 +2,15 @@
 
 Daily Report Agents is a bilingual workbench for employee daily reports, leave, and team weekly reports. The service runs on one Cloudflare Worker with D1, scheduled reminders, and Email Routing. Business dates use `Asia/Taipei` and Taiwan’s official office calendar.
 
+
+## Screenshots / 畫面截圖
+
+The sign-in page is available in English and Traditional Chinese. 繁體中文介面可在登入頁切換。
+
+![Daily Report Agents sign-in page in English](public/screenshots/sign-in-en.webp)
+
+![Daily Report Agents sign-in page in Traditional Chinese](public/screenshots/sign-in-zh-Hant.webp)
+
 ## Use the workbench
 
 1. Open the sign-in page and use the Lucide language control to choose English or Traditional Chinese. Enter your registered work email to receive a six-digit verification code. If you have enrolled a passkey, choose **Sign in with a passkey**. [Open the workbench](https://daily-report-agent.gl-info.workers.dev/daily?lang=en)
@@ -35,12 +44,10 @@ npm run build
 
 The GitHub Actions workflow checks pull requests and verifies pushes to `main`. After verification, it applies the idempotent D1 schema and deploys to Cloudflare. Set the repository Actions secret `CLOUDFLARE_API_TOKEN` to a scoped Cloudflare API token with **Workers Scripts: Edit** and **D1: Edit** for the deployment account. Worker runtime credentials stay in Cloudflare. [GitHub Actions workflow](.github/workflows/cloudflare.yml)
 
-For a manual deploy, authenticate Wrangler and apply the schema before publishing the Worker.
+For a manual deploy, authenticate Wrangler and run `npm run deploy`. It builds the Worker, applies the idempotent D1 schema, then publishes the Worker.
 
 ```sh
-npm run build
-npx wrangler d1 execute DB --remote --file=schema.sql
-npx wrangler deploy
+npm run deploy
 ```
 
 For environment variables, see [.env.example](.env.example). Release notes are in [CHANGELOG.md](CHANGELOG.md).
@@ -84,12 +91,10 @@ npm run build
 
 GitHub Actions 會檢查 PR 與 `main` 的推送。`main` 通過驗證後會先套用可重複執行的 D1 schema，再部署 Worker。請將限於部署帳戶、具有 **Workers Scripts: Edit** 和 **D1: Edit** 權限的 Cloudflare API Token 存為 repo 的 Actions Secret `CLOUDFLARE_API_TOKEN`。執行環境的帳密保存在 Cloudflare。[GitHub Actions 設定](.github/workflows/cloudflare.yml)
 
-若要手動部署，登入 Wrangler 後先更新 D1 schema，再發布 Worker。
+若要手動部署，登入 Wrangler 後執行 `npm run deploy`。指令會先建置 Worker、套用可重複執行的 D1 schema，再發布 Worker。
 
 ```sh
-npm run build
-npx wrangler d1 execute DB --remote --file=schema.sql
-npx wrangler deploy
+npm run deploy
 ```
 
 環境變數清單見 [.env.example](.env.example)，更新紀錄見 [CHANGELOG.md](CHANGELOG.md)。

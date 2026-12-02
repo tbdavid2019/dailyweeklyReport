@@ -77,10 +77,10 @@ export async function receiveMail(message: ForwardableEmailMessage, env: Env): P
   if (!user) return;
   const rawContent = parsed.text;
   if (!rawContent?.trim()) return;
+  const receivedDate = businessDate(appTimezone(env), received);
   const messageId = parsed.messageId?.trim();
   const key = await sha256(messageId && /^<[^<>\s]+@[^<>\s]+>$/.test(messageId)
-    ? `id:${messageId}` : `content:${replyDate || ''}\n${rawContent}`);
-  const receivedDate = businessDate(appTimezone(env), received);
+    ? `id:${messageId}` : `content:${replyDate || receivedDate}\n${rawContent}`);
   const at = received.toISOString();
   const trusted = identity === sender && qualifiesCompanySender(env, sender, parsed.headers);
   const token = trusted ? null : randomToken();
@@ -90,9 +90,18 @@ export async function receiveMail(message: ForwardableEmailMessage, env: Env): P
     (user_id, mail_key, reply_date, received_date, received_at, raw_content, status, confirmation_hash,
       confirmation_expires_at, confirmation_recipient, next_attempt_at, reference_version)
     SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, email, ?, COALESCE((SELECT version FROM reports WHERE user_id = users.id AND report_date = ?), 0)
-    FROM users WHERE id = ? AND is_active = 1 AND email = ? ON CONFLICT(user_id, mail_key) DO NOTHING`)
+    FROM users WHERE id = ? AND is_active = 1 AND email = ?
+      AND (? = 1 OR (SELECT COUNT(*) FROM inbound_mail WHERE user_id = users.id AND status = 'confirm'
+        AND confirmation_expires_at > ?) < 5)
+    ON CONFLICT(user_id, mail_key) DO UPDATE SET reply_date=excluded.reply_date, received_date=excluded.received_date,
+      received_at=excluded.received_at, raw_content=excluded.raw_content, status=excluded.status,
+      confirmation_hash=excluded.confirmation_hash, confirmation_expires_at=excluded.confirmation_expires_at,
+      confirmation_recipient=excluded.confirmation_recipient, next_attempt_at=excluded.next_attempt_at,
+      attempts=0, result_json=NULL, last_error=NULL, reference_version=excluded.reference_version
+      WHERE inbound_mail.status = 'failed' OR
+        (inbound_mail.status = 'confirm' AND inbound_mail.confirmation_expires_at <= ?)`)
     .bind(key, replyDate, receivedDate, at, rawContent, trusted ? 'pending' : 'confirm', hash, expires, at,
-      replyDate || receivedDate, user.id, user.email);
+      replyDate || receivedDate, user.id, user.email, trusted ? 1 : 0, at, at);
   if (token) {
     if (!env.APP_BASE_URL) throw new AppError(503, '請設定登入網站網址');
     const url = new URL('/confirm-inbound', env.APP_BASE_URL);
@@ -101,7 +110,10 @@ export async function receiveMail(message: ForwardableEmailMessage, env: Env): P
       text: `請登入後確認這封日報郵件。連結有效期為 48 小時。\nSign in and confirm your reply within 48 hours.\n${url.href}` });
     await env.DB.batch([insert, env.DB.prepare(`INSERT INTO notifications (notice_key, stage, recipient, due_at, next_attempt_at, payload_json, status)
       SELECT 'inbound-confirm:' || id, 'confirm', confirmation_recipient, ?, ?, ?, 'pending'
-      FROM inbound_mail WHERE user_id = ? AND mail_key = ? AND confirmation_hash = ? ON CONFLICT(notice_key) DO NOTHING`)
+      FROM inbound_mail WHERE user_id = ? AND mail_key = ? AND confirmation_hash = ?
+      ON CONFLICT(notice_key) DO UPDATE SET recipient=excluded.recipient, due_at=excluded.due_at,
+        next_attempt_at=excluded.next_attempt_at, payload_json=excluded.payload_json, status='pending', attempts=0, last_error=NULL
+        WHERE notifications.status <> 'sending'`)
       .bind(at, at, payload, user.id, key, hash)]);
     return;
   }
@@ -129,8 +141,15 @@ export async function processInbound(env: Env, targetId?: number): Promise<void>
     : [{ id: targetId }];
   for (const { id } of rows) {
     const now = new Date();
+    const exhausted = await env.DB.prepare(`UPDATE inbound_mail SET status = 'failed', last_error = '郵件處理重試次數已達上限'
+      WHERE id = ? AND status = 'processing' AND attempts >= 8 AND next_attempt_at <= ? RETURNING *`)
+      .bind(id, now.toISOString()).first<InboundRow>();
+    if (exhausted) {
+      await receiptNotice(env, exhausted, 'failed', '郵件處理重試次數已達上限，請重新提交。\nWe could not process your email after repeated attempts. Please submit it again.').run();
+      continue;
+    }
     const row = await env.DB.prepare(`UPDATE inbound_mail SET status = 'processing', attempts = attempts + 1, next_attempt_at = ?
-      WHERE id = ? AND status IN ('pending','retry','processing') AND next_attempt_at <= ? RETURNING *`)
+      WHERE id = ? AND status IN ('pending','retry','processing') AND attempts < 8 AND next_attempt_at <= ? RETURNING *`)
       .bind(new Date(now.getTime() + processingLeaseMs).toISOString(), id, now.toISOString()).first<InboundRow>();
     if (!row) continue;
     const actor = await env.DB.prepare('SELECT id, name, email, role, is_pm, display_timezone FROM users WHERE id = ? AND email = ? AND is_active = 1')
@@ -175,6 +194,9 @@ function receiptNotice(env: Env, row: InboundRow, status: 'done' | 'failed', tex
   const payload = JSON.stringify({ subject: '[日報回報] 郵件處理結果 | Daily report email result', text });
   return env.DB.prepare(`INSERT INTO notifications (notice_key, stage, recipient, due_at, next_attempt_at, payload_json, status)
     SELECT 'inbound-receipt:' || id, 'receipt', confirmation_recipient, ?, ?, ?, 'pending' FROM inbound_mail
-    WHERE id = ? AND status = ? AND attempts = ? ON CONFLICT(notice_key) DO NOTHING`)
+    WHERE id = ? AND status = ? AND attempts = ?
+    ON CONFLICT(notice_key) DO UPDATE SET due_at=excluded.due_at, next_attempt_at=excluded.next_attempt_at,
+      payload_json=excluded.payload_json, status='pending', attempts=0, last_error=NULL
+      WHERE notifications.status <> 'sending'`)
     .bind(at, at, payload, row.id, status, row.attempts);
 }
