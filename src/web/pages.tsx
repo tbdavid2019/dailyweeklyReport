@@ -14,7 +14,7 @@ function translate(locale: PageLocale, zh: string, en: string): string {
 }
 
 /*!
- * Lucide Languages and Circle User Round icons
+ * Lucide Languages, Circle User Round and Key Round icons
  * Copyright (c) 2026 Lucide Icons and Contributors
  *
  * Permission to use, copy, modify, and/or distribute this software for any
@@ -29,10 +29,12 @@ function translate(locale: PageLocale, zh: string, en: string): string {
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
-function Icon({ name }: { name: 'languages' | 'account' }) {
+function Icon({ name }: { name: 'languages' | 'account' | 'key' }) {
   return <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{name === 'languages'
     ? <><path d="m5 8 6 6" /><path d="m4 14 6-6 2-3" /><path d="M2 5h12" /><path d="M7 2h1" /><path d="m22 22-5-10-5 10" /><path d="M14 18h6" /></>
-    : <><path d="M17.925 20.056a6 6 0 0 0-11.851.001" /><circle cx="12" cy="11" r="4" /><circle cx="12" cy="12" r="10" /></>}</svg>;
+    : name === 'account'
+      ? <><path d="M17.925 20.056a6 6 0 0 0-11.851.001" /><circle cx="12" cy="11" r="4" /><circle cx="12" cy="12" r="10" /></>
+      : <><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></>}</svg>;
 }
 
 function CompanyMark({ name, logoUrl }: Branding) {
@@ -56,7 +58,7 @@ export function loginPage(locale: PageLocale, branding: Branding) {
     <h1>{signIn}</h1>
     <form id="otp-request" method="post" action="/api/auth/otp/request"><label>{en ? 'Work email' : '公司信箱'}<input name="email" type="email" autocomplete="email" required /></label><button class="primary" type="submit" disabled>{en ? 'Send verification code' : '寄送驗證碼'}</button></form>
     <form id="otp-verify" method="post" action="/api/auth/otp/verify" hidden><label>{en ? 'Verification code' : '驗證碼'}<input name="code" inputmode="numeric" autocomplete="one-time-code" required /></label><div class="actions"><button class="primary" type="submit" disabled>{signIn}</button><button type="button" id="otp-resend">{en ? 'Resend code' : '重新寄送'}</button><button type="button" id="otp-change">{en ? 'Change email' : '更換信箱'}</button></div></form>
-    <div class="passkey-sign-in" id="passkey-option" hidden><button type="button" id="passkey-sign-in">{en ? 'Sign in with a passkey' : '使用通行金鑰登入'}</button></div>
+    <div class="passkey-sign-in" id="passkey-option" hidden><button class="with-icon" type="button" id="passkey-sign-in"><Icon name="key" />{en ? 'Sign in with a passkey' : '用 Passkey 登入'}</button></div>
     <p class="feedback" id="auth-feedback" role="status"></p>
     <AccessHelp locale={locale} />
   </main></Document>;
@@ -86,7 +88,7 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
   const en = locale.language === 'en';
   const personal = en ? 'Personal settings' : '個人設定';
   const tokenTitle = en ? 'Personal API token' : '個人 API Token';
-  const devices = en ? 'Passkeys and devices' : '通行金鑰與裝置';
+  const devices = en ? 'Passkeys' : 'Passkey';
   const account = en ? 'Account' : '帳號';
   const navItems = [
     [workbenchPaths.daily, en ? 'Daily reports' : '日報'],
@@ -132,9 +134,15 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
         <div id="matrix" class="matrix-scroll" role="region" aria-label={en ? 'Daily report matrix. Scroll to view more dates.' : '日報矩陣，可捲動查看其他日期'} tabindex={0}></div>
       </section> : null}
       {view === workbenchPaths.weekly ? <section id="weekly" aria-labelledby="weekly-heading"><div class="page-heading"><h1 id="weekly-heading">{en ? 'Team weekly reports' : '小組週報'}</h1></div><form id="weekly-filter" class="toolbar"><label>{en ? 'Reporting week (Monday)' : '回報週（週一）'}<input name="week" type="date" required /></label><button class="primary">{en ? 'View report' : '查詢'}</button></form><p id="weekly-feedback" class="feedback" role="status"></p><div id="weekly-content"></div><div id="weekly-editor"></div></section> : null}
-      {view === workbenchPaths.personal ? <section id="personal" aria-labelledby="personal-heading"><div class="page-heading"><h1 id="personal-heading">{personal}</h1><div class="actions"><a data-workbench-link={workbenchPaths.devices} href={href(workbenchPaths.devices)}>{devices}</a><a data-workbench-link={workbenchPaths.tokens} href={href(workbenchPaths.tokens)}>{tokenTitle}</a></div></div><div id="personal-content"></div></section> : null}
+      {view === workbenchPaths.personal ? <section id="personal" aria-labelledby="personal-heading"><div class="page-heading"><h1 id="personal-heading">{personal}</h1><div class="actions"><a class="with-icon" data-workbench-link={workbenchPaths.devices} href={href(workbenchPaths.devices)}><Icon name="key" />{devices}</a><a data-workbench-link={workbenchPaths.tokens} href={href(workbenchPaths.tokens)}>{tokenTitle}</a></div></div><div id="personal-content"></div></section> : null}
       {view === workbenchPaths.tokens ? <section id="api-tokens" aria-labelledby="token-heading"><div class="page-heading"><h1 id="token-heading">{tokenTitle}</h1>{backToSettings}</div><div id="token-content" class="panel"></div></section> : null}
-      {view === workbenchPaths.devices ? <section id="devices" aria-labelledby="devices-heading"><div class="page-heading"><h1 id="devices-heading">{devices}</h1>{backToSettings}</div><div id="device-content" class="panel"></div></section> : null}
+      {view === workbenchPaths.devices ? <section id="devices" aria-labelledby="devices-heading"><div class="page-heading"><h1 id="devices-heading">{devices}</h1>{backToSettings}</div><div id="device-content" class="panel">
+        <form id="passkey-create" class="form-grid" hidden>
+          <label>{en ? 'Device name (optional)' : '裝置名稱（選填）'}<input name="label" type="text" maxlength={80} aria-describedby="passkey-name-help" /></label>
+          <button class="primary with-icon" type="submit" disabled><Icon name="key" />{en ? 'Add passkey' : '新增 Passkey'}</button>
+          <p class="muted" id="passkey-name-help">{en ? 'Leave the name blank to use the suggestion. You can rename it later.' : '留空會採用建議名稱，之後可以改名。'}</p>
+        </form>
+      </div></section> : null}
       {view === workbenchPaths.admin ? <section id="admin" aria-labelledby="admin-heading"><div class="page-heading"><h1 id="admin-heading">{en ? 'Admin workbench' : '管理工作台'}</h1></div><details class="admin-group"><summary>{en ? 'Company branding' : '公司識別'}</summary><div id="branding-content" class="panel"></div></details><p id="admin-feedback" class="feedback" role="status"></p><div id="admin-content"></div></section> : null}
     </main>
     {view === workbenchPaths.daily ? <dialog id="report-dialog" aria-labelledby="report-title"><div class="dialog-heading"><h2 id="report-title"></h2><form method="dialog"><button>{en ? 'Close' : '關閉'}</button></form></div><p id="report-feedback" class="feedback" role="status"></p><div id="report-content"></div></dialog> : null}

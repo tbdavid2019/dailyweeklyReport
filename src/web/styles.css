@@ -61,6 +61,8 @@ input[type='checkbox'] { accent-color: var(--teal); inline-size: 1.12rem; block-
 .icon-control::-webkit-details-marker { display: none; }
 .icon-control:hover, #account-menu[open] > summary { background: #d6e4e6; }
 .auth .icon-control:hover { background: var(--wash); }
+.with-icon { display: inline-flex; align-items: center; gap: .4rem; }
+.with-icon > svg { flex: none; inline-size: 1.1em; block-size: 1.1em; }
 #account-menu { position: relative; }
 .account-panel { position: absolute; z-index: 7; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; display: grid; gap: .3rem; width: min(14rem, 80vw); padding: .55rem; background: var(--paper); border: 1px solid var(--edge); border-radius: .5rem; }
 .account-panel > p:first-child { padding: .25rem .45rem; color: var(--muted); overflow-wrap: anywhere; }
@@ -134,6 +136,8 @@ thead th { background: #e5edf0; color: #203f49; font-weight: 750; }
 .auth form { display: grid; justify-items: start; margin-top: 1rem; gap: .85rem; }
 .auth label { width: 100%; }
 .passkey-sign-in { margin-block-start: .65rem; }
+#passkey-create[hidden] { display: none; }
+#passkey-name-help { flex-basis: 100%; font-size: .875rem; }
 .branding-preview { display: block; max-inline-size: 10rem; max-block-size: 4rem; object-fit: contain; }
 .auth .feedback { margin-top: .85rem; }
 dialog { color: var(--ink); border: 0; border-radius: .76rem; width: min(100% - 1.5rem, 42rem); max-height: calc(100dvh - 1.5rem); padding: clamp(.9rem, 3vw, 1.5rem); box-shadow: 0 12px 45px #14363a35; }

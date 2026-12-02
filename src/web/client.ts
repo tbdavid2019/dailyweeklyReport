@@ -162,10 +162,10 @@ function returnAfterSignIn() {
 async function usePasskey<T>(ceremony: () => Promise<T>): Promise<T> {
   try { return await ceremony(); } catch (error) {
     if (error instanceof Error && error.name === 'InvalidStateError') {
-      throw new RequestError(localize('這個通行金鑰已經新增。', 'This passkey is already registered.'), 400);
+      throw new RequestError(localize('這個 Passkey 已經新增。', 'This passkey is already registered.'), 400);
     }
     if (error instanceof Error && error.name === 'NotAllowedError') {
-      throw new RequestError(localize('未完成通行金鑰驗證。請重試或使用信箱驗證碼。', 'Passkey verification was not completed. Try again or use your email code.'), 400);
+      throw new RequestError(localize('未完成 Passkey 驗證。請重試或使用信箱驗證碼。', 'Passkey verification was not completed. Try again or use your email code.'), 400);
     }
     throw error;
   }
@@ -225,7 +225,7 @@ if (login && !bookmark) {
       const credential = await usePasskey(() => startAuthentication({ optionsJSON }));
       await api('/api/auth/passkeys/verify', 'POST', { credential });
       returnAfterSignIn();
-    }, localize('等待通行金鑰驗證…', 'Waiting for passkey verification…'));
+    }, localize('等待 Passkey 驗證…', 'Waiting for passkey verification…'));
   }
 }
 if (document.getElementById('inbound')) {
@@ -940,18 +940,25 @@ function setupDevices(stamp: Stamp) {
   const nameLabel = localize('裝置名稱', 'Device name');
   const feedback = status();
   const devices = node('div');
-  const label = input('label', 'text');
-  label.maxLength = 80;
-  const create = form([field(nameLabel, label)], localize('新增通行金鑰', 'Add passkey'), feedback, async ({ label }, element) => {
-    const name = String(label).trim();
-    if (!name) throw new RequestError(localize('請輸入裝置名稱。', 'Enter a device name.'), 400);
-    const optionsJSON = await api<PublicKeyCredentialCreationOptionsJSON>('/api/me/passkeys/options', 'POST');
-    const credential = await usePasskey(() => startRegistration({ optionsJSON }));
-    await api('/api/me/passkeys/verify', 'POST', { credential, label: name });
-    element.reset();
-    await loadDevices();
-    message(feedback, localize('通行金鑰已新增。', 'Passkey added.'));
-  });
+  const create = $<HTMLFormElement>('passkey-create');
+  const nameInput = create.elements.namedItem('label') as HTMLInputElement;
+  const suggestName = () => { nameInput.placeholder = `Passkey ${crypto.randomUUID().slice(0, 6).toUpperCase()}`; };
+  if (browserSupportsWebAuthn()) {
+    suggestName();
+    bindForm(create, feedback, async ({ label }) => {
+      const name = String(label).trim() || nameInput.placeholder;
+      const optionsJSON = await api<PublicKeyCredentialCreationOptionsJSON>('/api/me/passkeys/options', 'POST');
+      const credential = await usePasskey(() => startRegistration({ optionsJSON }));
+      await api('/api/me/passkeys/verify', 'POST', { credential, label: name });
+      create.reset();
+      suggestName();
+      await loadDevices();
+      message(feedback, localize('已新增 Passkey。', 'Passkey added.'));
+    });
+    create.hidden = false;
+  } else {
+    message(feedback, localize('這個瀏覽器無法新增 Passkey。', 'This browser cannot add a passkey.'));
+  }
   async function loadDevices() {
     const rows = await api<PasskeyDevice[]>('/api/me/passkeys');
     devices.replaceChildren(table([nameLabel, t('建立時間'), localize('上次使用', 'Last used'), t('操作')], rows.map(device => {
@@ -967,23 +974,18 @@ function setupDevices(stamp: Stamp) {
       });
       rename.append(summary, renameForm);
       const remove = button(localize('移除', 'Remove'), () => {
-        if (!window.confirm(localize(`要移除「${device.label}」的通行金鑰？`, `Remove the passkey named “${device.label}”?`))) return;
+        if (!window.confirm(localize(`要移除「${device.label}」的 Passkey？`, `Remove the passkey named “${device.label}”?`))) return;
         void run(remove, feedback, async () => {
           await api(`/api/me/passkeys/${device.id}`, 'DELETE');
           await loadDevices();
-          message(feedback, localize('通行金鑰已移除。', 'Passkey removed.'));
+          message(feedback, localize('已移除 Passkey。', 'Passkey removed.'));
         });
       });
       controls.append(rename, remove);
       return [device.label, stamp(device.created_at), stamp(device.last_used_at), controls];
-    }), localize('尚未新增通行金鑰。', 'No passkeys added yet.')));
+    }), localize('尚未新增 Passkey。', 'No passkeys added yet.')));
   }
-  const description = node('p', localize('先命名這組通行金鑰，再依裝置或密碼管理器的提示完成設定。之後可用它直接登入。', 'Name this passkey, then follow your device or password manager’s prompt. You can use it to sign in next time.'), 'muted');
-  $('device-content').append(description, create, feedback, devices);
-  if (!browserSupportsWebAuthn()) {
-    create.hidden = true;
-    message(feedback, localize('這個瀏覽器無法新增通行金鑰。', 'This browser cannot add a passkey.'));
-  }
+  $('device-content').append(feedback, devices);
   const loading = status();
   devices.append(loading);
   message(loading, t('正在讀取…'));
