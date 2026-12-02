@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.dev.vars*
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-*
+*.sqlite*
+node_modules/
+dist/
+.wrangler/
+worker-configuration.d.ts
+.DS_Store

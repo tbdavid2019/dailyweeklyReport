@@ -1,0 +1,30 @@
+name = "daily-report-agent"
+main = "src/index.ts"
+account_id = "b880fb22455cb1b8cd2725849e275a31"
+compatibility_date = "2026-12-02"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+keep_vars = true
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[assets]
+directory = "./dist/public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "daily-report-agent"
+database_id = "43a84a64-8b7a-4f3f-8ce1-f483a4bdda0c"
+
+[vars]
+APP_TIMEZONE = "Asia/Taipei"
+APP_BASE_URL = "https://daily-report-agent.gl-info.workers.dev"
+LLM_TIMEOUT_MS = "30000"
+CALENDAR_DATASET_ID = "14718"
+REMINDERS_ENABLED = "false"
+TRUST_COMPANY_MAILBOX_AUTH = "false"
+# Set SMTP, report routing, LLM, and optional Jira variables in the Worker environment.
+# Use Worker Secrets for API keys, SMTP credentials, and encryption keys.

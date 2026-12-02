@@ -1,0 +1,9 @@
+# Daily Report Agents
+
+> Internal daily reporting, leave, work calendars, and team weekly reports.
+
+- [SKILL.md - HTTPS API and email instructions](https://daily-report-agent.gl-info.workers.dev/SKILL.md)
+- [Daily reports](https://daily-report-agent.gl-info.workers.dev/daily?lang=en)
+- [Create a personal API token](https://daily-report-agent.gl-info.workers.dev/personal/api-tokens?lang=en)
+
+Personal agents use the HTTPS API with a revocable Bearer token created by the employee. Employees can also reply directly to reminder emails. Business dates use Asia/Taipei.
