@@ -1,3 +1,4 @@
+import { cached, invalidateNamespace } from './cache';
 import { AppError } from './db';
 import type { Env } from './env';
 import type { Branding } from './web/contracts';
@@ -20,7 +21,9 @@ function publicBranding(row: BrandingRow | null): Branding {
 }
 
 export async function getBranding(env: Env): Promise<Branding> {
-  return publicBranding(await env.DB.prepare('SELECT name, logo_version FROM company_branding WHERE id = 1').first<BrandingRow>());
+  return cached(env, 'branding', 'summary', 120_000, async () =>
+    publicBranding(await env.DB.prepare('SELECT name, logo_version FROM company_branding WHERE id = 1').first<BrandingRow>()),
+  );
 }
 
 function hasTag(bytes: Uint8Array, offset: number, tag: string): boolean {
@@ -71,8 +74,10 @@ export async function saveBranding(env: Env, input: Record<string, unknown>): Pr
   }
   const logo = input.logo;
   if (logo === undefined) {
-    return publicBranding(await env.DB.prepare(`INSERT INTO company_branding(id, name) VALUES (1, ?)
+    const branding = publicBranding(await env.DB.prepare(`INSERT INTO company_branding(id, name) VALUES (1, ?)
       ON CONFLICT(id) DO UPDATE SET name = excluded.name RETURNING name, logo_version`).bind(name).first<BrandingRow>());
+    invalidateNamespace(env, 'branding');
+    return branding;
   }
   let mime: LogoMime | null = null;
   let data: string | null = null;
@@ -84,14 +89,18 @@ export async function saveBranding(env: Env, input: Record<string, unknown>): Pr
     data = upload.data as string;
     version = crypto.randomUUID();
   }
-  return publicBranding(await env.DB.prepare(`INSERT INTO company_branding(id, name, logo_mime, logo_data, logo_version) VALUES (1, ?, ?, ?, ?)
+  const branding = publicBranding(await env.DB.prepare(`INSERT INTO company_branding(id, name, logo_mime, logo_data, logo_version) VALUES (1, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET name = excluded.name, logo_mime = excluded.logo_mime,
       logo_data = excluded.logo_data, logo_version = excluded.logo_version RETURNING name, logo_version`)
     .bind(name, mime, data, version).first<BrandingRow>());
+  invalidateNamespace(env, 'branding');
+  return branding;
 }
 
 export async function readBrandLogo(env: Env): Promise<{ mime: LogoMime; bytes: Uint8Array } | null> {
-  const row = await env.DB.prepare('SELECT logo_mime, logo_data FROM company_branding WHERE id = 1 AND logo_data IS NOT NULL')
-    .first<{ logo_mime: LogoMime; logo_data: string }>();
-  return row ? decodeLogo(row.logo_mime, row.logo_data) : null;
+  return cached(env, 'branding', 'logo', 300_000, async () => {
+    const row = await env.DB.prepare('SELECT logo_mime, logo_data FROM company_branding WHERE id = 1 AND logo_data IS NOT NULL')
+      .first<{ logo_mime: LogoMime; logo_data: string }>();
+    return row ? decodeLogo(row.logo_mime, row.logo_data) : null;
+  });
 }

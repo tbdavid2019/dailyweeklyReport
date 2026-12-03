@@ -1,6 +1,7 @@
 {
   "name": "daily-report-agent",
   "private": true,
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "build": "esbuild src/web/client.ts src/web/styles.css --bundle --minify --outdir=dist/public --entry-names=[name] && cp public/llms.txt public/SKILL.md dist/public/",

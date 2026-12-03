@@ -24,7 +24,8 @@ APP_TIMEZONE = "Asia/Taipei"
 APP_BASE_URL = "https://daily-report-agent.gl-info.workers.dev"
 LLM_TIMEOUT_MS = "30000"
 CALENDAR_DATASET_ID = "14718"
-REMINDERS_ENABLED = "false"
+REMINDERS_ENABLED = "true"
 TRUST_COMPANY_MAILBOX_AUTH = "false"
+REMOTE_DB_URL = "https://drdb.34-81-122-27.sslip.io"
 # Set SMTP, report routing, LLM, and optional Jira variables in the Worker environment.
 # Use Worker Secrets for API keys, SMTP credentials, and encryption keys.

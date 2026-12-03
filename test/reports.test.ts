@@ -113,6 +113,17 @@ test('project escalation email is preserved when omitted and cleared only explic
   assert.equal(cleared.escalation_email, null);
 });
 
+test('reassigning the same active team lead does not split the assignment interval', async t => {
+  const { db, env, employee, lead, pm } = fixtures(t);
+  org(db);
+  const { setAssignment } = await import('../src/organization');
+  const unchanged = await setAssignment(env, pm, { userId: lead.id, teamId: 1, effectiveFrom: '2026-12-02' }, true) as { id: number; unchanged?: boolean };
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM team_leads WHERE team_id = 1').get()?.c, 1);
+  await setAssignment(env, pm, { userId: employee.id, teamId: 1, effectiveFrom: '2026-12-03' }, true);
+  assert.equal(db.prepare('SELECT count(*) AS c FROM team_leads WHERE team_id = 1').get()?.c, 2);
+});
+
 
 
 function officialCsv(calendarYear: number, revised = false): string {
@@ -283,6 +294,10 @@ test('calendar headers distinguish holidays, makeup days and missing dates even 
   const empty = await getMatrix(env, pm, '2026-11-28', '2026-12-01', 999);
   assert.deepEqual(empty.rows, []);
   assert.deepEqual(empty.calendar, matrix.calendar);
+  const teamFiltered = await getMatrix(env, pm, '2026-11-28', '2026-12-01', undefined, 1);
+  assert.ok(teamFiltered.rows.some(item => item.id === employee.id));
+  assert.ok(matrix.teams.length > 0);
+  assert.equal((await getMatrix(env, pm, '2026-11-28', '2026-12-01', undefined, 999)).rows.length, 0);
 });
 
 test('each report cell retains its own Markdown versions across edits, retries and legacy reports', async t => {

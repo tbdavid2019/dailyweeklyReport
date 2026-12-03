@@ -4,13 +4,14 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { appTimezone, type Env } from '../env';
 import { AppError, integer, text } from '../db';
 import { authenticate, createToken, endSession, listTokens, rateLimit, requestOtp, revokeToken, sessionAgeSeconds, sessionCookie, verifyOtp } from '../auth';
+import { invalidateAuthUser } from '../cache';
 import { getBranding, saveBranding } from '../branding';
 import { addDays, businessDate, importCalendar, isDate, weekStart } from '../calendar';
 import { applyIntents, getMatrix, listLeave, listReportRevisions, readRaw, saveLeave, saveReport, type Actor } from '../reports';
 import { adminOverview, listUsers, requirePm, saveNotificationSettings, setAssignment, setOrg, setUser } from '../organization';
 import { confirmInbound } from '../mail/inbound';
 import { previewReminders, testReminder } from '../mail/reminders';
-import { globalJiraSettings, jiraIssueKeys, jiraLookup, jiraSettings, removeJira, saveGlobalJiraUrl, saveJira, savePersonalJiraUrl, type JiraIssue } from '../jira';
+import { globalJiraSettings, jiraIssueKeys, jiraLookupMatrix, jiraSettings, jiraWorklogMatrix, removeJira, saveGlobalJiraUrl, saveJira, savePersonalJiraUrl, verifyJiraCredentials } from '../jira';
 import { beginPasskeyAuthentication, beginPasskeyRegistration, finishPasskeyAuthentication, finishPasskeyRegistration, listPasskeys, passkeyChallengeAgeSeconds, removePasskey, renamePasskey } from '../passkeys';
 import { generateWeekly, getWeekly, listWeekly, saveWeekly, updateCycle } from '../weekly';
 
@@ -127,6 +128,7 @@ api.patch('/me', async c => {
     try { new Intl.DateTimeFormat('en', { timeZone: timezone }); } catch { throw new AppError(400, '找不到此時區。'); }
   }
   await c.env.DB.prepare('UPDATE users SET display_timezone = ? WHERE id = ?').bind(timezone, c.get('actor').id).run();
+  invalidateAuthUser(c.env, c.get('actor').id);
   return c.json({ display_timezone: timezone });
 });
 api.get('/me/leave', async c => c.json(await listLeave(c.env, c.get('actor'))));
@@ -204,7 +206,12 @@ api.put('/me/jira', async c => {
   if (Object.hasOwn(input, 'baseUrl')) await savePersonalJiraUrl(c.env, c.get('actor').id, input.baseUrl);
   const settings = await jiraSettings(c.env, c.get('actor').id);
   await saveJira(c.env, c.get('actor').id, text(input.email, 'Jira 帳號', 254), text(input.token, 'Jira API Token', 4096), settings.effectiveUrl);
-  return c.json({ ok: true });
+  const verification = await verifyJiraCredentials(c.env, c.get('actor').id);
+  return c.json({ ok: true, verification });
+});
+api.post('/me/jira/test', async c => {
+  webSession(c);
+  return c.json(await verifyJiraCredentials(c.env, c.get('actor').id));
 });
 api.put('/me/jira/url', async c => {
   webSession(c);
@@ -230,19 +237,25 @@ api.get('/reports', async c => {
   const end = date(c.req.query('end') || businessDate(appTimezone(c.env)));
   const start = date(c.req.query('start') || weekStart(end));
   const project = c.req.query('project');
+  const team = c.req.query('team');
+  const jiraView = c.req.query('jiraView') === 'worklog' ? 'worklog' : 'issue';
   if (start > end || end > addDays(start, 92)) throw new AppError(400, '日期範圍最多可包含 93 天。');
-  const matrix = await getMatrix(c.env, c.get('actor'), start, end, project ? integer(project, '專案') : undefined);
-  const keys = [...new Set(matrix.rows.flatMap(row => Object.values(row.cells)
-    .flatMap(cell => cell.report ? jiraIssueKeys(cell.report.summary_content) : [])))].slice(0, 20);
-  const jira: Record<string, JiraIssue | null> = {};
-  if (keys.length) {
-    const actorId = c.get('actor').id;
-    const lookup = await jiraLookup(c.env, [actorId]);
-    for (let i = 0; i < keys.length; i += 6) {
-      await Promise.all(keys.slice(i, i + 6).map(async key => { jira[key] = await lookup(actorId, key); }));
-    }
+  const matrix = await getMatrix(
+    c.env,
+    c.get('actor'),
+    start,
+    end,
+    project ? integer(project, '專案') : undefined,
+    team ? integer(team, '組別') : undefined,
+  );
+  if (jiraView === 'worklog') {
+    const wl = await jiraWorklogMatrix(c.env, c.get('actor').id, start, end, matrix.rows, appTimezone(c.env));
+    return c.json({ ...matrix, jira: {}, worklogs: wl.byUserDate, jiraState: wl.state, jiraDetail: wl.detail, jiraView: 'worklog' });
   }
-  return c.json({ ...matrix, jira });
+  const keys = [...new Set(matrix.rows.flatMap(row => Object.values(row.cells)
+    .flatMap(cell => cell.report ? jiraIssueKeys(cell.report.summary_content) : [])))];
+  const jiraResult = await jiraLookupMatrix(c.env, c.get('actor').id, keys);
+  return c.json({ ...matrix, jira: jiraResult.issues, worklogs: {}, jiraState: jiraResult.state, jiraDetail: jiraResult.detail, jiraView: 'issue' });
 });
 api.get('/reports/:id/raw', async c => {
   return c.json(await readRaw(c.env, c.get('actor'), integer(c.req.param('id'), '日報')));

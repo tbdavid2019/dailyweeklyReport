@@ -26,6 +26,8 @@ export interface Env {
   CALENDAR_DATASET_ID?: string;
   CALENDAR_CSV_URL?: string;
   REMINDERS_ENABLED?: string;
+  REMOTE_DB_URL?: string;
+  REMOTE_DB_TOKEN?: string;
 }
 
 export function appTimezone(env: Env): string {

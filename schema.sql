@@ -67,6 +67,8 @@ WHEN EXISTS (SELECT 1 FROM team_leads l WHERE l.id <> OLD.id AND l.team_id = NEW
   AND (NEW.effective_to IS NULL OR l.effective_from < NEW.effective_to))
 BEGIN SELECT RAISE(ABORT, 'lead_overlap'); END;
 CREATE INDEX IF NOT EXISTS memberships_team_period ON team_memberships(team_id, effective_from, effective_to);
+CREATE INDEX IF NOT EXISTS memberships_by_period ON team_memberships(effective_from, effective_to);
+CREATE INDEX IF NOT EXISTS team_leads_by_user ON team_leads(user_id, effective_from, effective_to);
 
 CREATE TABLE IF NOT EXISTS calendar_imports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,6 +122,7 @@ CREATE TABLE IF NOT EXISTS leave_days (
   updated_at TEXT NOT NULL,
   PRIMARY KEY(user_id, business_date)
 );
+CREATE INDEX IF NOT EXISTS leave_days_by_date ON leave_days(business_date, minutes);
 CREATE TABLE IF NOT EXISTS weekly_cycles (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   week_start TEXT NOT NULL UNIQUE,
@@ -160,6 +163,7 @@ CREATE TABLE IF NOT EXISTS weekly_jobs (
   next_attempt_at TEXT NOT NULL,
   PRIMARY KEY(team_id, cycle_id)
 );
+CREATE INDEX IF NOT EXISTS weekly_jobs_ready ON weekly_jobs(status, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS inbound_mail (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,6 +222,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   UNIQUE(user_id, report_date, stage)
 );
 CREATE INDEX IF NOT EXISTS notifications_ready ON notifications(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS notifications_by_date ON notifications(report_date, stage);
 CREATE TABLE IF NOT EXISTS notification_attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   notification_id INTEGER NOT NULL REFERENCES notifications(id),
@@ -228,6 +233,7 @@ CREATE TABLE IF NOT EXISTS notification_attempts (
   provider_message_id TEXT,
   UNIQUE(notification_id, attempt)
 );
+CREATE INDEX IF NOT EXISTS notification_attempts_open ON notification_attempts(started_at) WHERE finished_at IS NULL;
 CREATE TABLE IF NOT EXISTS otp_challenges (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),
@@ -240,17 +246,20 @@ CREATE TABLE IF NOT EXISTS otp_challenges (
   session_hash TEXT UNIQUE
 );
 CREATE INDEX IF NOT EXISTS otp_by_user ON otp_challenges(user_id, id DESC);
+CREATE INDEX IF NOT EXISTS otp_challenges_by_expires ON otp_challenges(expires_at);
 CREATE TABLE IF NOT EXISTS otp_rate_limits (
   request_key TEXT PRIMARY KEY,
   requests INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS otp_rate_limits_by_expires ON otp_rate_limits(expires_at);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   email TEXT NOT NULL COLLATE NOCASE,
   expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_by_expires ON sessions(expires_at);
 CREATE TABLE IF NOT EXISTS api_tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),

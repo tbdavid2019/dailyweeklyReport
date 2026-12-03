@@ -1,3 +1,4 @@
+import { cached, getCached, setCached } from '../cache';
 import { addDays, businessDate, isDate, localInstant } from '../calendar';
 import { AppError, normalizeEmail } from '../db';
 import { appTimezone, type Env } from '../env';
@@ -19,8 +20,8 @@ interface MissingReport {
   id: number;
   name: string;
   email: string;
+  team_name: string;
   project_name: string;
-  escalation_email: string | null;
   lead_email: string | null;
 }
 interface PlannedNotice {
@@ -69,32 +70,36 @@ export function reminderSlots(days: readonly CalendarDay[]): ReminderSlot[] {
 }
 
 async function settings(env: Env): Promise<Settings> {
-  const row = await env.DB.prepare('SELECT * FROM report_settings WHERE id = 1').first<Settings>();
-  if (!row) throw new AppError(503, '通知設定未初始化');
-  return row;
+  return cached(env, 'settings', 'report_settings', 15 * 60_000, async () => {
+    const row = await env.DB.prepare('SELECT * FROM report_settings WHERE id = 1').first<Settings>();
+    if (!row) throw new AppError(503, '通知設定未初始化');
+    return row;
+  });
 }
 
 async function calendarUntil(env: Env, end: string, lowerBound?: string): Promise<CalendarDay[]> {
-  const sql = lowerBound
-    ? 'SELECT date, is_workday FROM calendar_days WHERE date BETWEEN ? AND ? ORDER BY date'
-    : `SELECT date, is_workday FROM calendar_days WHERE date BETWEEN COALESCE((SELECT date FROM calendar_days
-        WHERE is_workday = 1 AND date < ? ORDER BY date DESC LIMIT 1 OFFSET 1), '0000-00-00') AND ? ORDER BY date`;
-  return (await env.DB.prepare(sql).bind(lowerBound ?? end, end).all<CalendarDay>()).results;
+  return cached(env, 'calendar', `until:${end}:${lowerBound ?? ''}`, 300_000, async () => {
+    const sql = lowerBound
+      ? 'SELECT date, is_workday FROM calendar_days WHERE date BETWEEN ? AND ? ORDER BY date'
+      : `SELECT date, is_workday FROM calendar_days WHERE date BETWEEN COALESCE((SELECT date FROM calendar_days
+          WHERE is_workday = 1 AND date < ? ORDER BY date DESC LIMIT 1 OFFSET 1), '0000-00-00') AND ? ORDER BY date`;
+    return (await env.DB.prepare(sql).bind(lowerBound ?? end, end).all<CalendarDay>()).results;
+  });
 }
 
 async function missingReports(env: Env, dates: string[]): Promise<Map<string, MissingReport[]>> {
   const grouped = new Map<string, MissingReport[]>();
   if (!dates.length) return grouped;
-  const rows = (await env.DB.prepare(`SELECT c.date, u.id, u.name, u.email, p.name AS project_name, p.escalation_email, lead.email AS lead_email
+  const rows = (await env.DB.prepare(`SELECT c.date, u.id, u.name, u.email, t.name AS team_name, p.name AS project_name, lead.email AS lead_email
     FROM json_each(?) dates JOIN calendar_days c ON c.date = dates.value AND c.is_workday = 1
     JOIN team_memberships m ON m.effective_from <= c.date AND (m.effective_to IS NULL OR m.effective_to > c.date)
-    JOIN users u ON u.id = m.user_id AND u.is_active = 1 JOIN projects p ON p.id = m.project_id
+    JOIN users u ON u.id = m.user_id AND u.is_active = 1 JOIN teams t ON t.id = m.team_id JOIN projects p ON p.id = m.project_id
     LEFT JOIN team_leads l ON l.team_id = m.team_id AND l.effective_from <= c.date AND (l.effective_to IS NULL OR l.effective_to > c.date)
     LEFT JOIN users lead ON lead.id = l.user_id AND lead.is_active = 1
     LEFT JOIN reports r ON r.user_id = u.id AND r.report_date = c.date
     LEFT JOIN leave_days d ON d.user_id = u.id AND d.business_date = c.date
     WHERE r.id IS NULL AND COALESCE(d.minutes, 0) < 480
-    ORDER BY c.date, p.name, u.name, u.id`).bind(JSON.stringify(dates)).all<MissingReport & { date: string }>()).results;
+    ORDER BY c.date, t.name, u.name, u.id`).bind(JSON.stringify(dates)).all<MissingReport & { date: string }>()).results;
   for (const row of rows) {
     const group = grouped.get(row.date);
     if (group) group.push(row);
@@ -143,38 +148,40 @@ function reminderMail(env: Env, stage: ReminderStage, date: string, member: Miss
   };
 }
 
-export function groupEscalations(missing: readonly MissingReport[], fallback: string | null): Map<string | null, MissingReport[]> {
-  const groups = new Map<string | null, MissingReport[]>();
-  for (const member of missing) {
-    const recipient = usableAddress(member.escalation_email) || usableAddress(fallback);
-    const group = groups.get(recipient);
-    if (group) group.push(member);
-    else groups.set(recipient, [member]);
+async function escalationRecipients(env: Env, fallback: string | null): Promise<(string | null)[]> {
+  const pms = await env.DB.prepare('SELECT email FROM users WHERE is_pm = 1 AND is_active = 1 ORDER BY id').all<{ email: string }>();
+  const recipients = new Set<string>();
+  for (const row of pms.results) {
+    const address = usableAddress(row.email);
+    if (address) recipients.add(address);
   }
-  return groups;
+  const extra = usableAddress(fallback);
+  if (extra) recipients.add(extra);
+  return recipients.size ? [...recipients] : [null];
 }
 
 function escalationMail(date: string, members: MissingReport[]): Omit<Mail, 'to'> {
-  const projects = new Map<string, string[]>();
+  const teams = new Map<string, string[]>();
   for (const member of members) {
-    const names = projects.get(member.project_name);
+    const names = teams.get(member.team_name);
     if (names) names.push(member.name);
-    else projects.set(member.project_name, [member.name]);
+    else teams.set(member.team_name, [member.name]);
   }
   return {
     subject: `[缺交日報彙整 | Missing daily reports] ${date}`,
-    text: `${date} 仍待提交的日報 / Daily reports still due\n\n${[...projects].sort(([a], [b]) => a.localeCompare(b, 'zh-TW'))
-      .map(([project, names]) => `${project}\n${names.map(name => `- ${name}`).join('\n')}`).join('\n\n')}`,
+    text: `${date} 仍待提交的日報 / Daily reports still due\n\n${[...teams].sort(([a], [b]) => a.localeCompare(b, 'zh-TW'))
+      .map(([team, names]) => `${team}\n${names.map(name => `- ${name}`).join('\n')}`).join('\n\n')}`,
   };
 }
 
-function plan(env: Env, config: Settings, slot: ReminderSlot, missing: MissingReport[], summaries?: Map<number, string>): PlannedNotice[] {
+function plan(env: Env, config: Settings, slot: ReminderSlot, missing: MissingReport[], managers: readonly (string | null)[], summaries?: Map<number, string>): PlannedNotice[] {
   const { stage, reportDate, scheduledDate } = slot;
   const dueAt = localInstant(scheduledDate, config[`${stage}_time`], appTimezone(env)).toISOString();
   if (stage === 'escalation') {
-    return [...groupEscalations(missing, config.escalation_email)].map(([recipient, members]) => ({
-      key: `${stage}:${reportDate}:${recipient || '-'}`, stage, reportDate, recipient, userId: null, dueAt,
-      mail: escalationMail(reportDate, members),
+    if (!missing.length) return [];
+    const mail = escalationMail(reportDate, missing);
+    return managers.map(recipient => ({
+      key: `${stage}:${reportDate}:${recipient || '-'}`, stage, reportDate, recipient, userId: null, dueAt, mail,
     }));
   }
   return missing.map(member => ({
@@ -183,22 +190,67 @@ function plan(env: Env, config: Settings, slot: ReminderSlot, missing: MissingRe
   }));
 }
 
+interface EnqueueGate {
+  nextDueMs: number;
+  emptySlots: Set<string>;
+}
+
 async function enqueueReminders(env: Env, config: Settings, today: string) {
   if (!config.enabled_from || config.enabled_from > today) return;
+  const nowMs = Date.now();
+  const gateKey = `${today}|${config.enabled_from}|${config.first_time}|${config.second_time}|${config.lead_time}|${config.escalation_time}|${config.escalation_email ?? ''}`;
+  const gate = getCached<EnqueueGate>(env, 'reminders', gateKey);
+  if (gate && nowMs < gate.nextDueMs) return;
+
+  const timezone = appTimezone(env);
   const catchupFrom = addDays(today, -14);
   const scanFrom = config.enabled_from > catchupFrom ? config.enabled_from : catchupFrom;
   const days = await calendarUntil(env, today, addDays(scanFrom, -7));
-  const slots = reminderSlots(days).filter(slot => slot.scheduledDate >= scanFrom);
-  const queue: D1PreparedStatement[] = [];
+  const slots = reminderSlots(days)
+    .filter(slot => slot.scheduledDate >= scanFrom && slot.reportDate >= config.enabled_from!)
+    .map(slot => ({
+      slot,
+      dueMs: localInstant(slot.scheduledDate, config[`${slot.stage}_time`], timezone).getTime(),
+    }));
+  const emptySlots = gate ? new Set(gate.emptySlots) : new Set<string>();
+  let nextDueMs = Number.POSITIVE_INFINITY;
+  const dueSlots = [];
+  for (const item of slots) {
+    const slotKey = `${item.slot.stage}:${item.slot.reportDate}`;
+    if (item.slot.scheduledDate === today && item.dueMs > nowMs) {
+      if (item.dueMs < nextDueMs) nextDueMs = item.dueMs;
+      continue;
+    }
+    if (!emptySlots.has(slotKey)) dueSlots.push(item);
+  }
+  if (!dueSlots.length) {
+    setCached(env, 'reminders', gateKey, { nextDueMs, emptySlots }, 15 * 60_000);
+    return;
+  }
   const existing = new Set((await env.DB.prepare(`SELECT DISTINCT stage, report_date FROM notifications
     WHERE report_date >= ?`).bind(scanFrom).all<{ stage: string; report_date: string }>()).results
     .map(row => `${row.stage}:${row.report_date}`));
-  const unprocessed = slots.filter(slot => slot.scheduledDate === today || !existing.has(`${slot.stage}:${slot.reportDate}`));
-  const byDate = await missingReports(env, [...new Set(unprocessed.map(slot => slot.reportDate))]);
+  const unprocessed = dueSlots
+    .map(item => item.slot)
+    .filter(slot => !existing.has(`${slot.stage}:${slot.reportDate}`));
+  if (!unprocessed.length) {
+    setCached(env, 'reminders', gateKey, { nextDueMs, emptySlots }, 15 * 60_000);
+    return;
+  }
+  const [byDate, managers] = await Promise.all([
+    missingReports(env, [...new Set(unprocessed.map(slot => slot.reportDate))]),
+    escalationRecipients(env, config.escalation_email),
+  ]);
+  const queue: D1PreparedStatement[] = [];
   for (const slot of unprocessed) {
     const missing = byDate.get(slot.reportDate) ?? [];
     const expired = slot.scheduledDate < today;
-    for (const notice of plan(env, config, slot, missing)) {
+    const planned = plan(env, config, slot, missing, managers);
+    if (!planned.length) {
+      emptySlots.add(`${slot.stage}:${slot.reportDate}`);
+      continue;
+    }
+    for (const notice of planned) {
       const error = expired ? '寄送階段已過期' : !notice.recipient ? '缺少可用的收件信箱' : null;
       queue.push(env.DB.prepare(`INSERT INTO notifications (notice_key, user_id, report_date, stage, recipient, due_at, next_attempt_at, status, last_error)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(notice_key) DO UPDATE SET recipient=excluded.recipient,
@@ -211,6 +263,7 @@ async function enqueueReminders(env: Env, config: Settings, today: string) {
     }
   }
   if (queue.length) await env.DB.batch(queue);
+  setCached(env, 'reminders', gateKey, { nextDueMs, emptySlots }, 15 * 60_000);
 }
 
 async function prepareNotice(env: Env, config: Settings, row: QueueRow, now: string, slots: ReminderSlot[]): Promise<Mail | null> {
@@ -230,8 +283,8 @@ async function prepareNotice(env: Env, config: Settings, row: QueueRow, now: str
   if (!slots.some(slot => slot.stage === row.stage && slot.reportDate === row.report_date)) return null;
   const missing = (await missingReports(env, [row.report_date])).get(row.report_date) ?? [];
   if (row.stage === 'escalation') {
-    const members = groupEscalations(missing, config.escalation_email).get(row.recipient);
-    return members?.length ? { to: row.recipient, ...escalationMail(row.report_date, members) } : null;
+    const managers = await escalationRecipients(env, config.escalation_email);
+    return missing.length && managers.includes(row.recipient) ? { to: row.recipient, ...escalationMail(row.report_date, missing) } : null;
   }
   const member = missing.find(candidate => candidate.id === row.user_id);
   if (!member) return null;
@@ -247,26 +300,42 @@ async function drainQueue(env: Env, config: Settings, enabled: boolean) {
   const today = businessDate(appTimezone(env), now);
   const dayStart = localInstant(today, '00:00', appTimezone(env)).toISOString();
   const stale = new Date(now.getTime() - 2 * 60_000).toISOString();
-  const slots = enabled ? reminderSlots(await calendarUntil(env, today)).filter(slot => slot.scheduledDate === today) : [];
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE notification_attempts SET finished_at = ?, result = 'unknown' WHERE finished_at IS NULL AND started_at < ?
-      AND EXISTS (SELECT 1 FROM notifications n WHERE n.id = notification_id AND n.status = 'sending' AND n.attempts = attempt)`)
-      .bind(at, stale),
-    env.DB.prepare(`UPDATE notifications SET status = 'unknown', last_error = '寄送中斷，無法確認結果' WHERE status = 'sending'
-      AND EXISTS (SELECT 1 FROM notification_attempts a WHERE a.notification_id = notifications.id AND a.attempt = notifications.attempts
-        AND a.result = 'unknown')`),
-    env.DB.prepare(`UPDATE notifications SET status = 'skipped', last_error = '寄送階段已過期'
-      WHERE stage IN ('first','second','lead','escalation') AND status IN ('pending','retry') AND due_at < ?`).bind(dayStart),
-  ]);
-  const confirmations = (await env.DB.prepare(`SELECT * FROM notifications WHERE stage IN ('confirm','receipt')
-    AND status IN ('pending','retry') AND next_attempt_at <= ? AND due_at <= ?
-    ORDER BY next_attempt_at, id LIMIT 10`).bind(at, at).all<QueueRow>()).results;
-  const reminders = enabled
-    ? (await env.DB.prepare(`SELECT * FROM notifications WHERE stage NOT IN ('confirm','receipt')
+  const [hasSending, hasExpired, confirmations, maybeReminders] = await env.DB.batch([
+    env.DB.prepare(`SELECT id FROM notifications WHERE status = 'sending' LIMIT 1`),
+    env.DB.prepare(`SELECT id FROM notifications WHERE stage IN ('first','second','lead','escalation')
+      AND status IN ('pending','retry') AND due_at < ? LIMIT 1`).bind(dayStart),
+    env.DB.prepare(`SELECT * FROM notifications WHERE stage IN ('confirm','receipt')
       AND status IN ('pending','retry') AND next_attempt_at <= ? AND due_at <= ?
-      ORDER BY next_attempt_at, id LIMIT 20`).bind(at, at).all<QueueRow>()).results
+      ORDER BY next_attempt_at, id LIMIT 10`).bind(at, at),
+    ...(enabled ? [env.DB.prepare(`SELECT * FROM notifications WHERE stage NOT IN ('confirm','receipt')
+      AND status IN ('pending','retry') AND next_attempt_at <= ? AND due_at <= ?
+      ORDER BY next_attempt_at, id LIMIT 20`).bind(at, at)] : []),
+  ]);
+  const cleanups: D1PreparedStatement[] = [];
+  if (hasSending.results.length) {
+    cleanups.push(
+      env.DB.prepare(`UPDATE notification_attempts SET finished_at = ?, result = 'unknown' WHERE finished_at IS NULL AND started_at < ?
+        AND EXISTS (SELECT 1 FROM notifications n WHERE n.id = notification_id AND n.status = 'sending' AND n.attempts = attempt)`)
+        .bind(at, stale),
+      env.DB.prepare(`UPDATE notifications SET status = 'unknown', last_error = '寄送中斷，無法確認結果' WHERE status = 'sending'
+        AND EXISTS (SELECT 1 FROM notification_attempts a WHERE a.notification_id = notifications.id AND a.attempt = notifications.attempts
+          AND a.result = 'unknown')`),
+    );
+  }
+  if (hasExpired.results.length) {
+    cleanups.push(
+      env.DB.prepare(`UPDATE notifications SET status = 'skipped', last_error = '寄送階段已過期'
+        WHERE stage IN ('first','second','lead','escalation') AND status IN ('pending','retry') AND due_at < ?`).bind(dayStart),
+    );
+  }
+  if (cleanups.length) await env.DB.batch(cleanups);
+
+  const reminderRows = enabled
+    ? (maybeReminders.results as QueueRow[]).filter(row => row.due_at >= dayStart)
     : [];
-  const rows = [...confirmations, ...reminders];
+  const rows = [...(confirmations.results as QueueRow[]), ...reminderRows];
+  if (!rows.length) return;
+  const slots = reminderRows.length ? reminderSlots(await calendarUntil(env, today)).filter(slot => slot.scheduledDate === today) : [];
   for (const row of rows) {
     const mail = await prepareNotice(env, config, row, at, slots);
     if (!mail) {
@@ -319,18 +388,21 @@ export async function previewReminders(env: Env, date: string): Promise<PlannedN
   if (!isDate(date)) throw new AppError(400, '日期格式無效');
   const config = await settings(env);
   const slots = reminderSlots(await calendarUntil(env, date)).filter(slot => slot.scheduledDate === date);
-  const byDate = await missingReports(env, [...new Set(slots.map(slot => slot.reportDate))]);
+  const [byDate, managers] = await Promise.all([
+    missingReports(env, [...new Set(slots.map(slot => slot.reportDate))]),
+    escalationRecipients(env, config.escalation_email),
+  ]);
   const notices: PlannedNotice[] = [];
   for (const slot of slots) {
     const missing = byDate.get(slot.reportDate) ?? [];
     if (slot.stage !== 'first' || !missing.length) {
-      notices.push(...plan(env, config, slot, missing));
+      notices.push(...plan(env, config, slot, missing, managers));
       continue;
     }
     const prior = await previousWorkday(env, slot.reportDate);
     const summaries = prior ? (await env.DB.prepare('SELECT user_id,summary_content FROM reports WHERE report_date = ?')
       .bind(prior).all<{ user_id: number; summary_content: string }>()).results : [];
-    notices.push(...plan(env, config, slot, missing, new Map(summaries.map(row => [row.user_id, row.summary_content]))));
+    notices.push(...plan(env, config, slot, missing, managers, new Map(summaries.map(row => [row.user_id, row.summary_content]))));
   }
   return notices;
 }

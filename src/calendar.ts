@@ -1,3 +1,4 @@
+import { invalidateNamespace } from './cache';
 import { AppError, sha256 } from './db';
 import type { Env } from './env';
 
@@ -187,4 +188,5 @@ export async function importCalendar(env: Env, year: number): Promise<void> {
       ON CONFLICT (date) DO UPDATE SET is_workday = excluded.is_workday, note = excluded.note, import_id = excluded.import_id
       WHERE calendar_days.import_id <> excluded.import_id`).bind(json, year, checksum),
   ]);
+  invalidateNamespace(env, 'matrix', 'calendar', 'reminders');
 }

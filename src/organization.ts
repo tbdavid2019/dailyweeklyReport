@@ -1,3 +1,4 @@
+import { invalidateAuthUser, invalidateNamespace } from './cache';
 import { appTimezone, type Env } from './env';
 import { AppError, emailAddress, integer, text } from './db';
 import { addDays, businessDate, isDate } from './calendar';
@@ -23,8 +24,10 @@ export async function setUser(env: Env, actor: Actor, input: Input, id?: number)
   }
   try {
     if (id === undefined) {
-      return await env.DB.prepare(`INSERT INTO users(name,email,role,is_active,is_pm) VALUES (?,?,?,?,?) RETURNING ${rosterFields}`)
+      const created = await env.DB.prepare(`INSERT INTO users(name,email,role,is_active,is_pm) VALUES (?,?,?,?,?) RETURNING ${rosterFields}`)
         .bind(name, email, role, input.isActive === false ? 0 : 1, input.isPm === true ? 1 : 0).first();
+      invalidateNamespace(env, 'matrix', 'weekly', 'reminders');
+      return created;
     }
     const active = typeof input.isActive === 'boolean' ? Number(input.isActive) : null;
     const pm = typeof input.isPm === 'boolean' ? Number(input.isPm) : null;
@@ -45,6 +48,8 @@ export async function setUser(env: Env, actor: Actor, input: Input, id?: number)
       if (!exists) throw new AppError(404, '找不到人員。');
       throw new AppError(409, '至少需保留一位啟用中的大 PM。');
     }
+    invalidateAuthUser(env, id);
+    invalidateNamespace(env, 'matrix', 'weekly', 'reminders');
     return updated.results[0];
   } catch (error) {
     if (error instanceof Error && error.message.includes('UNIQUE constraint failed: users.email')) {
@@ -99,6 +104,7 @@ export async function setOrg(env: Env, actor: Actor, kind: 'unit' | 'team' | 'pr
   try {
     const row = await statement.first();
     if (!row) throw new AppError(404, '找不到專案。');
+    invalidateNamespace(env, 'matrix', 'weekly', 'reminders');
     return row;
   } catch (error) {
     if (error instanceof Error && /constraint failed/i.test(error.message)) throw new AppError(409, '名稱重複或指定的單位不存在。');
@@ -116,6 +122,17 @@ export async function setAssignment(env: Env, actor: Actor, input: Input, lead: 
   const field = lead ? 'team_id' : 'user_id';
   const key = lead ? teamId : userId;
   const projectId = lead ? undefined : integer(input.projectId, '專案');
+  const existing = await (lead
+    ? env.DB.prepare(`SELECT id, user_id, team_id, NULL AS project_id, effective_from FROM team_leads
+        WHERE team_id = ? AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)
+        ORDER BY effective_from DESC LIMIT 1`).bind(teamId, date, date)
+    : env.DB.prepare(`SELECT id, user_id, team_id, project_id, effective_from FROM team_memberships
+        WHERE user_id = ? AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)
+        ORDER BY effective_from DESC LIMIT 1`).bind(userId, date, date)
+  ).first<{ id: number; user_id: number; team_id: number; project_id: number | null; effective_from: string }>();
+  if (existing && (lead ? existing.user_id === userId : existing.team_id === teamId && existing.project_id === projectId)) {
+    return { id: existing.id, unchanged: true };
+  }
   const next = `(SELECT MIN(effective_from) FROM ${table} WHERE ${field} = ? AND effective_from > ?)`;
   const insert = lead
     ? env.DB.prepare(`INSERT INTO team_leads(team_id,user_id,effective_from,effective_to,changed_by)
@@ -129,6 +146,7 @@ export async function setAssignment(env: Env, actor: Actor, input: Input, lead: 
         .bind(date, actor.id, key, date, date),
       insert,
     ]);
+    invalidateNamespace(env, 'matrix', 'weekly', 'reminders');
     return added.results[0];
   } catch (error) {
     if (error instanceof Error && /constraint failed|_overlap/i.test(error.message)) {
@@ -149,7 +167,9 @@ export async function saveNotificationSettings(env: Env, actor: Actor, input: In
   });
   if (times[1] >= times[2]) throw new AppError(400, '組長通知時間應晚於二催。');
   const email = input.escalation_email ? emailAddress(input.escalation_email) : null;
-  return env.DB.prepare(`UPDATE report_settings SET enabled_from = ?,first_time = ?,second_time = ?,lead_time = ?,
+  const updated = await env.DB.prepare(`UPDATE report_settings SET enabled_from = ?,first_time = ?,second_time = ?,lead_time = ?,
     escalation_time = ?,escalation_email = ?,updated_by = ?,updated_at = CURRENT_TIMESTAMP WHERE id = 1 RETURNING *`)
     .bind(enabled, ...times, email, actor.id).first();
+  invalidateNamespace(env, 'settings', 'matrix', 'reminders');
+  return updated;
 }

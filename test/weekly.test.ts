@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import type { Env } from '../src/env';
-import { globalJiraSettings, jiraIssueKeys, jiraLookup, jiraSettings, jiraStatus, removeJira, saveGlobalJiraUrl, saveJira, savePersonalJiraUrl } from '../src/jira';
+import { globalJiraSettings, jiraIssueKeys, jiraLookup, jiraLookupMatrix, jiraSettings, jiraStatus, jiraWorklogMatrix, removeJira, saveGlobalJiraUrl, saveJira, savePersonalJiraUrl, verifyJiraCredentials } from '../src/jira';
 import type { Actor } from '../src/reports';
 import { generateWeekly, getWeekly, listWeekly, runWeekly, saveWeekly, updateCycle } from '../src/weekly';
 
@@ -109,7 +109,7 @@ test('weekly candidates track historical membership, makeup workdays and separat
       return selectionResponse(['2:OPS-3', '3:OPS-3']);
     }
     assert.equal(url.href, 'https://jira.example/rest/api/3/issue/OPS-3?fields=summary%2Cstatus%2Cduedate');
-    assert.equal(options?.redirect, 'error');
+    assert.equal(options?.redirect, 'manual');
     const auth = Buffer.from(new Headers(options?.headers).get('Authorization')!.slice(6), 'base64').toString();
     lookups.push(auth);
     if (auth === 'pat@jira.example:personal-token') return Response.json({ fields: {
@@ -266,7 +266,7 @@ test('personal Jira credentials are encrypted, origin-bound, and only use shared
   const sharedLookup = await jiraLookup({ ...env, JIRA_BASE_URL: undefined }, [peer.id]);
   assert.equal(await sharedLookup(peer.id, 'OPS-1'), null);
   assert.deepEqual(requests, ['pat@jira.example:personal-token', 'shared@jira.example:shared-token'].map(credential => ({
-    origin: 'https://jira.example', authorization: `Basic ${Buffer.from(credential).toString('base64')}`, redirect: 'error',
+    origin: 'https://jira.example', authorization: `Basic ${Buffer.from(credential).toString('base64')}`, redirect: 'manual',
   })));
 });
 test('Jira URL settings resolve personal override, global default, then environment fallback', async t => {
@@ -302,4 +302,128 @@ test('Jira URL settings resolve personal override, global default, then environm
   assert.equal((await jiraSettings(env, peer.id)).effectiveUrl, 'https://global.atlassian.net');
   assert.equal((await jiraSettings(env, peer.id)).source, 'global');
   assert.equal(await (await jiraLookup(env, [peer.id]))(peer.id, 'OPS-1'), null);
+});
+test('Jira matrix lookup supports bulkfetch, scoped API tokens, gateway URLs, and auth diagnostics', async t => {
+  const { env } = fixture(t);
+  const noCredEnv = { ...env, JIRA_BASE_URL: undefined, JIRA_SHARED_EMAIL: undefined, JIRA_SHARED_API_TOKEN: undefined };
+  assert.deepEqual(await jiraLookupMatrix(noCredEnv, peer.id, ['EAWD-468']), { state: 'unconfigured', issues: {} });
+
+  await savePersonalJiraUrl(env, peer.id, 'https://company.atlassian.net');
+  await saveJira(env, peer.id, 'pat@jira.example', 'scoped-token');
+
+  const urls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL, init?: RequestInit) => {
+    urls.push(`${init?.method ?? 'GET'} ${url.href}`);
+    if (url.href === 'https://company.atlassian.net/rest/api/3/issue/bulkfetch') {
+      return Response.json({ issues: [], issueErrors: [] }, {
+        status: 200,
+        headers: { 'x-seraph-loginreason': 'AUTHENTICATED_FAILED' },
+      });
+    }
+    if (url.href === 'https://company.atlassian.net/_edge/tenant_info') {
+      return Response.json({ cloudId: 'cloud-123' });
+    }
+    if (url.href === 'https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/issue/bulkfetch') {
+      const body = JSON.parse(String(init?.body)) as { issueIdsOrKeys: string[] };
+      if (body.issueIdsOrKeys.includes('NONEXISTENT-0')) return Response.json({ issues: [], issueErrors: [] });
+      return Response.json({
+        issues: body.issueIdsOrKeys.filter(k => k !== 'MISS-1').map(key => ({
+          key,
+          fields: { summary: `Title ${key}`, status: { name: 'In Progress' }, duedate: '2026-12-10' },
+        })),
+      });
+    }
+    if (url.href === 'https://company.atlassian.net/rest/api/3/issue/EAWD-468?fields=summary%2Cstatus%2Cduedate') {
+      return Response.json({ errorMessages: ['Issue does not exist'] }, {
+        status: 404,
+        headers: { 'x-seraph-loginreason': 'AUTHENTICATED_FAILED' },
+      });
+    }
+    if (url.href === 'https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/issue/EAWD-468?fields=summary%2Cstatus%2Cduedate') {
+      return Response.json({ fields: { summary: 'Single fallback', status: { name: 'Done' }, duedate: null } });
+    }
+    throw new Error(`Unexpected fetch: ${url.href}`);
+  });
+
+  const keys = [...Array.from({ length: 60 }, (_, idx) => `EAWD-${idx + 1}`), 'MISS-1'];
+  const matrixResult = await jiraLookupMatrix(noCredEnv, peer.id, keys);
+  assert.equal(matrixResult.state, 'ok');
+  assert.equal(matrixResult.issues['EAWD-24']?.title, 'Title EAWD-24');
+  assert.equal(matrixResult.issues['EAWD-60']?.title, 'Title EAWD-60');
+  assert.equal(matrixResult.issues['MISS-1'], null);
+
+  const verified = await verifyJiraCredentials(noCredEnv, peer.id);
+  assert.deepEqual(verified, { ok: true, state: 'ok', mode: 'scoped' });
+
+  const singleLookup = await jiraLookup(noCredEnv, [peer.id]);
+  assert.equal((await singleLookup(peer.id, 'EAWD-468'))?.title, 'Single fallback');
+  assert.ok(urls.includes('POST https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/issue/bulkfetch'));
+
+  await savePersonalJiraUrl(env, peer.id, 'https://api.atlassian.com/ex/jira/cloud-123/');
+  assert.equal((await jiraSettings(noCredEnv, peer.id)).effectiveUrl, 'https://api.atlassian.com/ex/jira/cloud-123');
+  assert.deepEqual(await jiraLookupMatrix(noCredEnv, peer.id, ['EAWD-1']), { state: 'stale', issues: {} });
+
+  await saveJira(noCredEnv, peer.id, 'pat@jira.example', 'bad-token');
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 401 }));
+  assert.deepEqual(await jiraLookupMatrix(noCredEnv, peer.id, ['EAWD-1']), { state: 'auth_failed', detail: 'HTTP 401', issues: {} });
+  assert.deepEqual(await verifyJiraCredentials(noCredEnv, peer.id), { ok: false, state: 'auth_failed', status: 401 });
+});
+test('Jira worklog lookup aggregates logged time per user and local date across scoped gateway', async t => {
+  const { env } = fixture(t);
+  const noCredEnv = { ...env, JIRA_BASE_URL: undefined, JIRA_SHARED_EMAIL: undefined, JIRA_SHARED_API_TOKEN: undefined };
+  await savePersonalJiraUrl(env, peer.id, 'https://company.atlassian.net');
+  await saveJira(env, peer.id, 'pat@jira.example', 'scoped-token');
+
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    if (url.href === 'https://company.atlassian.net/rest/api/3/search/jql') {
+      return Response.json({ issues: [] }, { status: 200, headers: { 'x-seraph-loginreason': 'AUTHENTICATED_FAILED' } });
+    }
+    if (url.href === 'https://company.atlassian.net/_edge/tenant_info') {
+      return Response.json({ cloudId: 'cloud-123' });
+    }
+    if (url.href === 'https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/search/jql') {
+      return Response.json({
+        issues: [{ key: 'EAWD-468', fields: { summary: 'SEO Fix' } }],
+        isLast: true,
+      });
+    }
+    if (url.href.startsWith('https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/user/search')) {
+      return Response.json([{ accountId: 'acc-peer', emailAddress: 'peer@company.example', displayName: 'Peer' }]);
+    }
+    if (url.href.startsWith('https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/issue/EAWD-468/worklog')) {
+      return Response.json({
+        worklogs: [
+          {
+            author: { accountId: 'acc-peer', displayName: 'Peer' },
+            started: '2026-11-26T16:30:00.000+0000', // 2026-11-27 00:30 in Asia/Taipei
+            timeSpentSeconds: 5400,
+            comment: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Reviewed PR' }] }] },
+          },
+          {
+            author: { displayName: teammate.name },
+            started: '2026-11-26T03:00:00.000+0000', // 2026-11-26 11:00 in Asia/Taipei
+            timeSpentSeconds: 3600,
+            comment: 'Testing',
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url.href}`);
+  });
+
+  const result = await jiraWorklogMatrix(
+    noCredEnv,
+    peer.id,
+    '2026-11-26',
+    '2026-11-27',
+    [
+      { id: peer.id, name: peer.name, email: 'peer@company.example' },
+      { id: teammate.id, name: teammate.name, email: 'teammate@company.example' },
+    ],
+    'Asia/Taipei',
+  );
+  assert.equal(result.state, 'ok');
+  assert.equal(result.byUserDate[String(peer.id)]?.['2026-11-27']?.totalSeconds, 5400);
+  assert.equal(result.byUserDate[String(peer.id)]?.['2026-11-27']?.entries[0]?.comment, 'Reviewed PR');
+  assert.equal(result.byUserDate[String(teammate.id)]?.['2026-11-26']?.totalSeconds, 3600);
 });

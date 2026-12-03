@@ -6,7 +6,7 @@ import type { PageLocale } from './locale';
 import { workbenchHref, workbenchPaths, type WorkbenchPath } from './routes';
 
 function Document({ title, locale, children }: { title: string; locale: PageLocale; children: JSX.Element }) {
-  return <>{raw('<!DOCTYPE html>')}<html lang={locale.language}><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>{title} | Daily Report Agents</title><link rel="stylesheet" href="/styles.css?v=20261202" /><script src="/client.js?v=20261202" type="module"></script></head><body>{children}</body></html></>;
+  return <>{raw('<!DOCTYPE html>')}<html lang={locale.language}><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>{title} | Daily Report Agents</title><link rel="stylesheet" href="/styles.css?v=20261203-4" /><script src="/client.js?v=20261203-4" type="module"></script></head><body>{children}</body></html></>;
 }
 
 function translate(locale: PageLocale, zh: string, en: string): string {
@@ -107,8 +107,10 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
     [workbenchPaths.personal, personal],
     ...(actor.is_pm ? [[workbenchPaths.admin, en ? 'Admin' : '管理'] as const] : []),
   ] as const;
-  const activeNav = view === workbenchPaths.tokens || view === workbenchPaths.devices ? workbenchPaths.personal : view;
-  const title = view === workbenchPaths.tokens ? tokenTitle : view === workbenchPaths.devices ? devices : navItems.find(([path]) => path === view)?.[1] ?? personal;
+  const isDailyView = view === workbenchPaths.daily || view === workbenchPaths.worklog;
+  const isWorklogView = view === workbenchPaths.worklog || (view === workbenchPaths.daily && search.get('jiraView') === 'worklog');
+  const activeNav = view === workbenchPaths.tokens || view === workbenchPaths.devices ? workbenchPaths.personal : isDailyView ? workbenchPaths.daily : view;
+  const title = isWorklogView ? (en ? 'Jira logged time' : 'Jira 工時對照') : view === workbenchPaths.tokens ? tokenTitle : view === workbenchPaths.devices ? devices : navItems.find(([path]) => path === activeNav)?.[1] ?? personal;
   const href = (path: WorkbenchPath) => workbenchHref(path, search);
   const backToSettings = <a data-workbench-link={workbenchPaths.personal} href={href(workbenchPaths.personal)}>{en ? 'Back to personal settings' : '返回個人設定'}</a>;
   return <Document title={title} locale={locale}><div id="workspace" data-user={actor.id} data-zone={appTimezone} data-display-zone={actor.display_timezone ?? ''} data-email={actor.email}>
@@ -129,9 +131,16 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
       </div>
     </header>
     <main id="main" tabindex={-1}>
-      {view === workbenchPaths.daily ? <section id="daily" aria-labelledby="daily-heading"><div class="page-heading"><h1 id="daily-heading">{en ? 'Daily report matrix' : '日報矩陣'}</h1><div class="actions"><button type="button" id="export" disabled>{en ? 'Export to Excel' : '匯出 Excel'}</button><button type="button" id="today-report" class="primary" hidden>{en ? 'Write today’s report' : '填寫今日日報'}</button></div></div>
-        <form id="daily-filter" class="toolbar"><label>{en ? 'Start date' : '開始日期'}<input type="date" name="start" required /></label><label>{en ? 'End date' : '結束日期'}<input type="date" name="end" required /></label><label>{en ? 'Project' : '專案'}<select name="project"><option value="">{en ? 'All projects' : '全部專案'}</option></select></label><button>{en ? 'Apply filters' : '套用篩選'}</button></form>
-        <details class="daily-help" open>
+      {isDailyView ? <section id="daily" aria-labelledby="daily-heading"><div class="page-heading"><h1 id="daily-heading">{en ? 'Daily report matrix' : '日報矩陣'}</h1><div class="actions"><button type="button" id="export" disabled>{en ? 'Export to Excel' : '匯出 Excel'}</button><button type="button" id="export-csv" disabled>{en ? 'Export CSV' : '匯出 CSV'}</button><button type="button" id="today-report" class="primary" hidden>{en ? 'Write today’s report' : '填寫今日日報'}</button></div></div>
+        <div class="view-bar">
+          <nav class="view-tabs" aria-label={en ? 'Jira display view' : '檢視視角'}>
+            <a id="view-issue" data-workbench-link={workbenchPaths.daily} data-jira-view="issue" href={href(workbenchPaths.daily)} aria-current={isWorklogView ? undefined : 'page'}>{en ? 'Reports & Jira titles' : '日報內容 ＋ Jira 標題'}</a>
+            <a id="view-worklog" data-workbench-link={workbenchPaths.worklog} data-jira-view="worklog" href={href(workbenchPaths.worklog)} aria-current={isWorklogView ? 'page' : undefined}>{en ? 'Jira logged time (Worklog)' : 'Jira 工時（Log Time）'}</a>
+          </nav>
+          <button type="button" id="copy-view-link" class="copy-link-btn">{en ? 'Copy share link' : '複製此視角連結'}</button>
+        </div>
+        <form id="daily-filter" class="toolbar"><label>{en ? 'Start date' : '開始日期'}<input type="date" name="start" required /></label><label>{en ? 'End date' : '結束日期'}<input type="date" name="end" required /></label><label>{en ? 'Team' : '組別'}<select name="team"><option value="">{en ? 'All teams' : '全部組別'}</option></select></label><label>{en ? 'Sort by' : '排序'}<select name="sort"><option value="name-asc">{en ? 'Name (A–Z)' : '姓名（A–Z）'}</option><option value="team-asc">{en ? 'Team' : '組別'}</option><option value="role-asc">{en ? 'Role' : '職能'}</option><option value="missing-desc">{en ? 'Most missing' : '缺交天數（多 → 少）'}</option><option value="submitted-desc">{en ? 'Most submitted' : '已交天數（多 → 少）'}</option><option value="hours-desc">{en ? 'Jira hours (high–low)' : 'Jira 工時（多 → 少）'}</option><option value="hours-asc">{en ? 'Jira hours (low–high)' : 'Jira 工時（少 → 多）'}</option></select></label><button>{en ? 'Apply filters' : '套用篩選'}</button></form>
+        <details class="daily-help" id="daily-help">
           <summary>{en ? 'Submit by email or API' : '用回信或 API 填報'}</summary>
           <ol>
             <li>{en ? 'Reply to the reminder from your registered email address. Above the quoted message, describe the work you completed on the date shown in the reminder. For example, “Fixed the sign-in timeout (APP-123) and verified the fix.” The reply-to address identifies the report date, even if you reply later.' : '用登記信箱按提醒信的「回覆」，在引用原信上方寫提醒信所列日期完成的工作。例如「修正登入逾時（APP-123），已通過測試」。即使晚幾天回信，系統仍會依回覆地址判定日報日期。'}</li>
@@ -167,6 +176,6 @@ export function appPage(actor: Actor, { view, search, branding, appTimezone, rep
       </div></section> : null}
       {view === workbenchPaths.admin ? <section id="admin" aria-labelledby="admin-heading"><div class="page-heading"><h1 id="admin-heading">{en ? 'Admin workbench' : '管理工作台'}</h1></div><details class="admin-group"><summary>{en ? 'Company branding' : '公司識別'}</summary><div id="branding-content" class="panel"></div></details><p id="admin-feedback" class="feedback" role="status"></p><div id="admin-content"></div></section> : null}
     </main>
-    {view === workbenchPaths.daily ? <dialog id="report-dialog" aria-labelledby="report-title"><div class="dialog-heading"><h2 id="report-title"></h2><form method="dialog"><button>{en ? 'Close' : '關閉'}</button></form></div><p id="report-feedback" class="feedback" role="status"></p><div id="report-content"></div></dialog> : null}
+    {isDailyView ? <dialog id="report-dialog" aria-labelledby="report-title"><div class="dialog-heading"><h2 id="report-title"></h2><form method="dialog"><button>{en ? 'Close' : '關閉'}</button></form></div><p id="report-feedback" class="feedback" role="status"></p><div id="report-content"></div></dialog> : null}
   </div></Document>;
 }

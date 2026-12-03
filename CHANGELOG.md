@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-03
+
+- Added a remote SQLite HTTP bridge (`server/sqlite-bridge.mjs`) and `RemoteSqliteD1` adapter (`src/remote-db.ts`) backed by `REMOTE_DB_URL` and `REMOTE_DB_TOKEN`, migrating live production SQLite onto GCP VM `hybris-web3` (`https://drdb.34-81-122-27.sslip.io`) with daily `VACUUM INTO` hot backups to eliminate Cloudflare D1 daily row-read quota lockouts.
+- Added an isolate memory cache (`src/cache.ts`) with automatic write invalidation across the daily report matrix, session/token authentication, company branding/logo, Jira contexts, Jira issue/worklog lookups, calendar data, and reminder settings.
+- Added missing SQLite indexes in `schema.sql` (`team_leads_by_user`, `memberships_by_period`, `leave_days_by_date`, `weekly_jobs_ready`, `notifications_by_date`, `notification_attempts_open`, and auth expiration indexes) and optimized 5-minute reminder/weekly crons to skip redundant scans when idle or before `due_at`.
+- Overhauled Jira integration (`src/jira.ts`, `src/web/api.ts`) with `redirect: 'manual'` Cloudflare Workers compatibility, Atlassian Scoped API Token gateway fallback (`/_edge/tenant_info` + `bulkfetch`), explicit credential verification (`POST /api/me/jira/test`), and a Jira Worklog view (`jiraView=worklog`) with direct `/daily` and `/daily/worklog` shareable routes.
+- Improved the daily report matrix UX (`src/web/client.ts`, `src/web/styles.css`, `src/web/export-xlsx.ts`): visually separated daily summaries from Jira cards, added hover zoom previews, kept the `專案` column in Excel/CSV exports while simplifying the table with a Team filter and Sort selector, pinned the `姓名` column with role/email hover details, and collapsed the email/API help box after first sign-in.
+- Routed reminder escalations to active senior PMs (with optional `report_settings.escalation_email`), filtered catch-up slots by `enabled_from`, enabled reminders (`REMINDERS_ENABLED=true`), collapsed historical org/lead intervals in Admin, and prevented same-person team lead reassignments from splitting active intervals.
+- Fixed Cloudflare Workers `redirect: 'manual'` compatibility in `src/llm.ts`, added read-only AI summary previews on weekly reports, switched `Accept-Language` fallback to default non-Chinese browsers to English (`src/web/locale.ts`), and published an English-only `public/SKILL.md` with `charset=utf-8`.
+- Added GNU AGPL-3.0 licensing (`LICENSE`, `package.json`, `README.md`).
+- 新增遠端 SQLite HTTP 橋接服務（`server/sqlite-bridge.mjs`）與 `RemoteSqliteD1` 轉接層（`src/remote-db.ts`），透過 `REMOTE_DB_URL` 與 `REMOTE_DB_TOKEN` 將正式資料庫切換至 GCP VM `hybris-web3`（`https://drdb.34-81-122-27.sslip.io`），並設定每日 `VACUUM INTO` 熱備份，徹底擺脫 Cloudflare D1 免費額度每日讀取上限鎖死問題。
+- 新增 Worker Isolate 記憶體快取層（`src/cache.ts`）與寫入即時失效機制，涵蓋日報矩陣快照、登入 Session/Token 驗證、公司品牌/Logo、Jira 設定與工單/工時查詢、行事曆及催繳設定。
+- 在 `schema.sql` 補齊關鍵查詢索引（`team_leads_by_user`、`memberships_by_period`、`leave_days_by_date`、`weekly_jobs_ready`、`notifications_by_date`、`notification_attempts_open` 與認證過期索引），並最佳化每 5 分鐘執行的催繳與週報 Cron，在尚未到期或空閒時跳過重複全表掃描。
+- 重構 Jira 整合（`src/jira.ts`、`src/web/api.ts`）：修正 Cloudflare Workers `redirect: 'manual'` 相容性、支援 Atlassian Scoped API Token Gateway 自動備援（`/_edge/tenant_info` 與 `bulkfetch`）、新增憑證測試端點 `POST /api/me/jira/test`，並新增支援直達網址 `/daily` 與 `/daily/worklog` 的 Jira 工時（Worklog）視角切換與複製分享連結。
+- 最佳化日報矩陣介面（`src/web/client.ts`、`src/web/styles.css`、`src/web/export-xlsx.ts`）：在儲存格內明確區分「日報內容」與「Jira 資訊」、新增滑鼠懸停放大預覽卡、簡化工具列為組別篩選與排序（Excel/CSV 匯出仍保留展開後的專案欄位）、左側僅固定姓名並於懸停顯示職能與信箱，以及將「用回信或 API 填報」說明改為首次登入後自動收合。
+- 將大主管催繳彙整信收件者改為自動寄給所有啟用中的大 PM（可選搭配全域升級信箱）、依 `enabled_from` 過濾補催範圍、正式啟用自動催繳（`REMINDERS_ENABLED=true`）、管理後台收合歷史指派紀錄，並修正同組長重複指派時不當切斷生效區間的問題。
+- 修正 `src/llm.ts` 在 Cloudflare Workers 的 `redirect: 'manual'` 相容性、開放週報頁面唯讀查看 AI 彙整內容、調整瀏覽器語言偵測預設讓非中文語系一律顯示英文（`src/web/locale.ts`），並將 `public/SKILL.md` 改為純英文與 `charset=utf-8`。
+- 補齊專案 GNU AGPL-3.0 授權標示（`LICENSE`、`package.json`、`README.md`）。
+
 ## 2026-12-02
 
 - Added shareable links for daily reports, weekly reports, personal settings, API tokens, devices, and administration. Sign-in returns to the requested page, and older bookmarks still open the corresponding workbench page.

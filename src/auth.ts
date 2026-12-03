@@ -1,3 +1,4 @@
+import { deleteCached, getCached, invalidateAuthUser, setCached } from './cache';
 import { AppError, emailAddress, randomToken, sha256, text } from './db';
 import type { Env } from './env';
 import { sendMail } from './mail/smtp';
@@ -91,19 +92,40 @@ export async function authenticate(env: Env, bearer?: string, cookie?: string): 
   if (bearer !== undefined) {
     const token = /^Bearer (dr_[A-Za-z0-9_-]{43})$/i.exec(bearer)?.[1];
     if (!token) return null;
+    const tokenHash = await sha256(token);
+    const cacheKey = `api:${tokenHash}`;
+    const hit = getCached<{ actor: Actor; channel: 'api' }>(env, 'auth', cacheKey);
+    if (hit) return hit;
     const actor = await env.DB.prepare(`SELECT ${actorFields} FROM api_tokens t JOIN users u ON u.id = t.user_id
-      WHERE t.token_hash = ? AND t.revoked_at IS NULL AND u.is_active = 1`).bind(await sha256(token)).first<Actor>();
-    return actor ? { actor, channel: 'api' } : null;
+      WHERE t.token_hash = ? AND t.revoked_at IS NULL AND u.is_active = 1`).bind(tokenHash).first<Actor>();
+    if (!actor) return null;
+    const identity = { actor, channel: 'api' as const };
+    setCached(env, 'auth', cacheKey, identity, 20_000);
+    return identity;
   }
   if (!cookie || !/^[A-Za-z0-9_-]{43}$/.test(cookie)) return null;
-  const actor = await env.DB.prepare(`SELECT ${actorFields} FROM sessions s JOIN users u ON u.id = s.user_id
+  const sessionHash = await sha256(cookie);
+  const cacheKey = `web:${sessionHash}`;
+  const hit = getCached<{ actor: Actor; channel: 'web' }>(env, 'auth', cacheKey);
+  if (hit) return hit;
+  const now = Date.now();
+  const row = await env.DB.prepare(`SELECT ${actorFields}, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ? AND s.expires_at > ? AND s.email = u.email AND u.is_active = 1`)
-    .bind(await sha256(cookie), Date.now()).first<Actor>();
-  return actor ? { actor, channel: 'web' } : null;
+    .bind(sessionHash, now).first<Actor & { expires_at: number }>();
+  if (!row) return null;
+  const { expires_at: expiresAt, ...actor } = row;
+  const ttl = Math.min(20_000, expiresAt - now);
+  const identity = { actor, channel: 'web' as const };
+  if (ttl > 0) setCached(env, 'auth', cacheKey, identity, ttl);
+  return identity;
 }
 
 export async function endSession(env: Env, token: string | undefined): Promise<void> {
-  if (token) await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(await sha256(token)).run();
+  if (token) {
+    const tokenHash = await sha256(token);
+    await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+    deleteCached(env, 'auth', `web:${tokenHash}`);
+  }
 }
 
 export async function listTokens(env: Env, actor: Actor) {
@@ -122,6 +144,7 @@ export async function createToken(env: Env, actor: Actor, labelInput: unknown): 
 export async function revokeToken(env: Env, actor: Actor, id: number): Promise<void> {
   await env.DB.prepare('UPDATE api_tokens SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ? AND revoked_at IS NULL')
     .bind(actor.id, id).run();
+  invalidateAuthUser(env, actor.id);
 }
 
 export async function cleanAuth(env: Env, now: Date): Promise<void> {

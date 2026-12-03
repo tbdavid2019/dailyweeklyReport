@@ -52,6 +52,10 @@ npm run deploy
 
 For environment variables, see [.env.example](.env.example). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`). Copyright (C) 2026 tbdavid2019.
+
 ---
 
 # 日報工作台
@@ -98,3 +102,7 @@ npm run deploy
 ```
 
 環境變數清單見 [.env.example](.env.example)，更新紀錄見 [CHANGELOG.md](CHANGELOG.md)。
+
+## 授權條款
+
+本專案採用 [GNU Affero General Public License v3.0 或更新版本](LICENSE)（`AGPL-3.0-or-later`）授權。Copyright (C) 2026 tbdavid2019。

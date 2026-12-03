@@ -1,3 +1,4 @@
+import { cached, getCached, invalidateNamespace, setCached } from './cache';
 import { addDays, businessDate, isDate, localInstant, weekStart } from './calendar';
 import { AppError } from './db';
 import { appTimezone, type Env } from './env';
@@ -74,17 +75,19 @@ function validateWeek(week: string): void {
 }
 
 async function ensureCycle(env: Env, week: string): Promise<Cycle> {
-  const timeZone = appTimezone(env);
-  const tuesday = addDays(week, 8);
-  const start = localInstant(tuesday, '14:00', timeZone).toISOString();
-  const end = localInstant(tuesday, '15:00', timeZone).toISOString();
-  const [, found] = await env.DB.batch<Cycle>([
-    env.DB.prepare(`INSERT INTO weekly_cycles(week_start, meeting_start, meeting_end, due_at, updated_at)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT(week_start) DO NOTHING`)
-      .bind(week, start, end, start, new Date().toISOString()),
-    env.DB.prepare(`SELECT ${cycleFields} FROM weekly_cycles WHERE week_start = ?`).bind(week),
-  ]);
-  return found.results[0];
+  return cached(env, 'weekly', `cycle:${week}`, 300_000, async () => {
+    const timeZone = appTimezone(env);
+    const tuesday = addDays(week, 8);
+    const start = localInstant(tuesday, '14:00', timeZone).toISOString();
+    const end = localInstant(tuesday, '15:00', timeZone).toISOString();
+    const [, found] = await env.DB.batch<Cycle>([
+      env.DB.prepare(`INSERT INTO weekly_cycles(week_start, meeting_start, meeting_end, due_at, updated_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(week_start) DO NOTHING`)
+        .bind(week, start, end, start, new Date().toISOString()),
+      env.DB.prepare(`SELECT ${cycleFields} FROM weekly_cycles WHERE week_start = ?`).bind(week),
+    ]);
+    return found.results[0];
+  });
 }
 
 export async function updateCycle(env: Env, actor: Actor, input: {
@@ -111,6 +114,7 @@ export async function updateCycle(env: Env, actor: Actor, input: {
       updated_by = excluded.updated_by, updated_at = excluded.updated_at RETURNING ${cycleFields}`)
     .bind(input.weekStart, start, end, due, actual ?? null, actor.id, new Date().toISOString(),
       input.actualEnd !== undefined ? 1 : 0).first<Cycle>();
+  invalidateNamespace(env, 'weekly');
   return cycle!;
 }
 
@@ -359,13 +363,16 @@ export async function runWeekly(env: Env): Promise<void> {
   const timeZone = appTimezone(env);
   const monday = weekStart(businessDate(timeZone, now));
   const week = addDays(monday, -7);
-  if (now >= localInstant(monday, '09:00', timeZone)) {
+  if (now >= localInstant(monday, '09:00', timeZone) && !getCached<boolean>(env, 'weekly', `seeded:${week}`)) {
     const cycle = await ensureCycle(env, week);
     await env.DB.prepare(`INSERT INTO weekly_jobs(team_id, cycle_id, status, next_attempt_at)
       SELECT id, ?, 'retry', ? FROM teams WHERE NOT EXISTS (
         SELECT 1 FROM weekly_suggestions s WHERE s.team_id = teams.id AND s.cycle_id = ?)
       ON CONFLICT(team_id, cycle_id) DO NOTHING`).bind(cycle.id, at, cycle.id).run();
+    setCached(env, 'weekly', `seeded:${week}`, true, 6 * 3_600_000);
   }
+  const hasOpen = await env.DB.prepare(`SELECT 1 FROM weekly_jobs WHERE status IN ('retry', 'processing') LIMIT 1`).first();
+  if (!hasOpen) return;
   const [, , ready] = await env.DB.batch<Job>([
     env.DB.prepare(`UPDATE weekly_jobs AS j SET status = 'done', next_attempt_at = ?
       WHERE status IN ('retry', 'processing') AND EXISTS (SELECT 1 FROM weekly_suggestions s

@@ -40,10 +40,14 @@ async function call<T>(server: Endpoint, messages: unknown, timeout: number, val
       headers: { Authorization: `Bearer ${server.key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: server.model, messages }),
       signal,
-      redirect: 'error',
+      redirect: 'manual',
     });
   } catch {
     throw new LlmError(signal.aborted ? 'timeout' : 'network', true);
+  }
+  if (String(response.type) === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new LlmError('network', true);
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);

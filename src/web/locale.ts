@@ -21,10 +21,10 @@ function preferredLanguage(header: string): Language {
   for (const entry of header.split(',')) {
     const [tag, weight] = entry.trim().toLowerCase().split(/\s*;\s*/, 2);
     const preference = tag.split('-')[0];
-    if (preference !== 'en' && preference !== 'zh') continue;
+    if (!preference || preference === '*') continue;
     const quality = weight === undefined ? 1 : /^q=(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(weight) ? Number(weight.slice(2)) : 0;
     if (quality > highestQuality) {
-      language = preference === 'en' ? 'en' : 'zh-Hant';
+      language = preference === 'zh' ? 'zh-Hant' : 'en';
       highestQuality = quality;
     }
   }

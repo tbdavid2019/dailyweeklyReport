@@ -9,6 +9,7 @@ import { appTimezone, type Env } from './env';
 import { LlmError } from './llm';
 import { processInbound, receiveMail } from './mail/inbound';
 import { runReminders } from './mail/reminders';
+import { createRemoteD1 } from './remote-db';
 import { api } from './web/api';
 import { pageLocale } from './web/locale';
 import { accessDeniedPage, appPage, confirmPage, loginPage } from './web/pages';
@@ -51,7 +52,15 @@ app.get('/company-logo', async c => {
   return new Response(logo.bytes, { headers: { 'Content-Type': logo.mime, 'Cache-Control': 'public, max-age=300' } });
 });
 for (const asset of ['/client.js', '/styles.css', '/llms.txt', '/SKILL.md']) {
-  app.get(asset, c => c.env.ASSETS.fetch(c.req.raw));
+  app.get(asset, async c => {
+    const response = await c.env.ASSETS.fetch(c.req.raw);
+    if ((asset === '/llms.txt' || asset === '/SKILL.md') && response.ok) {
+      const headers = new Headers(response.headers);
+      headers.set('Content-Type', asset === '/SKILL.md' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8');
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
+  });
 }
 app.notFound(c => c.json({ error: '找不到頁面。' }, 404));
 app.onError((error, c) => {
@@ -77,13 +86,25 @@ async function scheduledMaintenance(env: Env, now: Date): Promise<void> {
   if (results.some(result => result.status === 'rejected')) console.warn('maintenance_incomplete', { year, upcoming });
 }
 
+function withRemoteDb(env: Env): Env {
+  if (!env.REMOTE_DB_URL || !env.REMOTE_DB_TOKEN) return env;
+  return {
+    ...env,
+    DB: createRemoteD1({ url: env.REMOTE_DB_URL, token: env.REMOTE_DB_TOKEN }),
+  };
+}
+
 export default {
-  fetch: app.fetch,
-  async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext) {
+  fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    return app.fetch(request, withRemoteDb(env), ctx);
+  },
+  async email(message: ForwardableEmailMessage, rawEnv: Env, ctx: ExecutionContext) {
+    const env = withRemoteDb(rawEnv);
     await receiveMail(message, env);
     ctx.waitUntil(processInbound(env).catch(() => console.error('inbound_processing_failed')));
   },
-  async scheduled(controller: ScheduledController, env: Env) {
+  async scheduled(controller: ScheduledController, rawEnv: Env) {
+    const env = withRemoteDb(rawEnv);
     const tasks = await Promise.allSettled([
       scheduledMaintenance(env, new Date(controller.scheduledTime)),
       processInbound(env),

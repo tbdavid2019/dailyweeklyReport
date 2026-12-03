@@ -1,6 +1,6 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration, type PublicKeyCredentialCreationOptionsJSON, type PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
 import MarkdownIt from 'markdown-it';
-import { exportMatrix } from './export-xlsx';
+import { exportMatrix, exportMatrixCsv } from './export-xlsx';
 import { apiErrorMessage, intentMessage, locale, localize, t } from './client-locale';
 import type { Branding, PasskeyDevice } from './contracts';
 import { workbenchHref, workbenchPaths, type WorkbenchPath } from './routes';
@@ -258,14 +258,78 @@ interface DailyCell {
   canReadRaw: boolean;
 }
 interface DailyRow {
-  id: number; name: string; email: string; role: string; project: string; cells: Record<string, DailyCell>;
+  id: number; name: string; email: string; role: string; project: string; team: string; cells: Record<string, DailyCell>;
 }
+interface JiraWorklogEntry {
+  issueKey: string;
+  issueTitle: string | null;
+  seconds: number;
+  started: string;
+  comment?: string;
+}
+interface JiraDayWorklog {
+  totalSeconds: number;
+  entries: JiraWorklogEntry[];
+}
+type JiraLookupState = 'ok' | 'unconfigured' | 'stale' | 'auth_failed' | 'forbidden' | 'unreachable';
 interface Matrix {
   dates: string[];
   calendar: { date: string; workday: boolean | null; note: string }[];
   projects: { id: number; name: string }[];
+  teams: { id: number; name: string; unit: string }[];
   rows: DailyRow[];
   jira: Record<string, { title: string | null; status: string | null; dueDate: string | null } | null>;
+  worklogs?: Record<string, Record<string, JiraDayWorklog>>;
+  jiraView?: 'issue' | 'worklog';
+  jiraState?: JiraLookupState;
+  jiraDetail?: string;
+}
+function formatDuration(seconds: number) {
+  if (seconds <= 0) return '0h';
+  const hours = seconds / 3600;
+  if (hours < 0.1) return `${Math.max(1, Math.round(seconds / 60))}m`;
+  return `${Number(hours.toFixed(2))}h`;
+}
+function rowTotalSeconds(rowId: number, data: Matrix) {
+  const days = data.worklogs?.[String(rowId)];
+  if (!days) return 0;
+  return data.dates.reduce((sum, date) => sum + (days[date]?.totalSeconds ?? 0), 0);
+}
+function rowStatusCount(row: DailyRow, data: Matrix, target: DailyCell['status']) {
+  return data.dates.reduce((count, date) => count + (row.cells[date]?.status === target ? 1 : 0), 0);
+}
+function sortMatrixRows(rows: DailyRow[], sortKey: string, data: Matrix) {
+  const compareText = (a: string, b: string) => a.localeCompare(b, locale);
+  const copy = [...rows];
+  copy.sort((a, b) => {
+    switch (sortKey) {
+      case 'name-desc': return compareText(b.name, a.name) || a.id - b.id;
+      case 'role-asc': return compareText(a.role, b.role) || compareText(a.name, b.name);
+      case 'role-desc': return compareText(b.role, a.role) || compareText(a.name, b.name);
+      case 'email-asc': return compareText(a.email, b.email);
+      case 'email-desc': return compareText(b.email, a.email);
+      case 'project-asc': return compareText(a.project, b.project) || compareText(a.name, b.name);
+      case 'project-desc': return compareText(b.project, a.project) || compareText(a.name, b.name);
+      case 'team-asc': return compareText(a.team, b.team) || compareText(a.name, b.name);
+      case 'team-desc': return compareText(b.team, a.team) || compareText(a.name, b.name);
+      case 'missing-desc': return rowStatusCount(b, data, 'missing') - rowStatusCount(a, data, 'missing') || compareText(a.name, b.name);
+      case 'submitted-desc': return rowStatusCount(b, data, 'submitted') - rowStatusCount(a, data, 'submitted') || compareText(a.name, b.name);
+      case 'hours-desc': return rowTotalSeconds(b.id, data) - rowTotalSeconds(a.id, data) || compareText(a.name, b.name);
+      case 'hours-asc': return rowTotalSeconds(a.id, data) - rowTotalSeconds(b.id, data) || compareText(a.name, b.name);
+      default: return compareText(a.name, b.name) || a.id - b.id;
+    }
+  });
+  return copy;
+}
+function jiraStateNotice(state?: JiraLookupState, detail?: string) {
+  const suffix = detail ? ` (${detail})` : '';
+  switch (state) {
+    case 'stale': return t('Jira 網址已變更，請到個人設定重新儲存憑證。');
+    case 'auth_failed': return `${t('Jira 驗證失敗，請到個人設定檢查帳號與 API Token。')}${suffix}`;
+    case 'forbidden': return `${t('Jira 權限不足，請確認 Token 包含 read:jira-work。')}${suffix}`;
+    case 'unreachable': return `${t('部分或全部 Jira 無法連線，請稍後再試。')}${suffix}`;
+    default: return '';
+  }
 }
 function shift(date: string, days: number) {
   const timestamp = new Date(`${date}T00:00:00Z`);
@@ -308,15 +372,42 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
   const weekday = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
 
   const dailyFilter = $<HTMLFormElement>('daily-filter');
+  const dailyHelp = document.getElementById('daily-help') as HTMLDetailsElement | null;
+  if (dailyHelp) {
+    try {
+      const seenKey = `daily-help-seen:${currentUser}`;
+      if (!localStorage.getItem(seenKey)) {
+        dailyHelp.open = true;
+        localStorage.setItem(seenKey, '1');
+      }
+    } catch {
+      // Ignore storage access errors in restricted browser contexts.
+    }
+  }
   const dailyFeedback = $('daily-feedback');
-  const projectFilter = dailyFilter.elements.namedItem('project') as HTMLSelectElement;
+  const teamFilter = dailyFilter.elements.namedItem('team') as HTMLSelectElement;
+  const sortFilter = dailyFilter.elements.namedItem('sort') as HTMLSelectElement;
   const startFilter = dailyFilter.elements.namedItem('start') as HTMLInputElement;
   const endFilter = dailyFilter.elements.namedItem('end') as HTMLInputElement;
   const reportDialog = $<HTMLDialogElement>('report-dialog');
   const exportButton = $<HTMLButtonElement>('export');
+  const exportCsvButton = $<HTMLButtonElement>('export-csv');
+  const copyViewLinkButton = $<HTMLButtonElement>('copy-view-link');
+  const viewLinks = [...document.querySelectorAll<HTMLAnchorElement>('a[data-jira-view]')];
   const urlFilters = new URLSearchParams(location.search);
   startFilter.value = urlFilters.get('start') || shift(today, -6);
   endFilter.value = urlFilters.get('end') || today;
+  let currentJiraView: 'issue' | 'worklog' = location.pathname === workbenchPaths.worklog || urlFilters.get('jiraView') === 'worklog' ? 'worklog' : 'issue';
+  const initialSort = urlFilters.get('sort') || 'name-asc';
+  if ([...sortFilter.options].some(opt => opt.value === initialSort)) sortFilter.value = initialSort;
+  let currentSort = initialSort;
+  function syncViewTabs() {
+    for (const link of viewLinks) {
+      if (link.dataset.jiraView === currentJiraView) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+  }
+  syncViewTabs();
   let matrix: Matrix | undefined;
   let appliedQuery = '';
   let matrixRequest: AbortController | undefined;
@@ -333,7 +424,154 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
     $('report-content').replaceChildren();
     message(reportFeedback, '');
   });
+  let zoomCard = document.querySelector<HTMLDivElement>('.cell-zoom-card');
+  if (!zoomCard) {
+    zoomCard = node('div', undefined, 'cell-zoom-card');
+    zoomCard.hidden = true;
+    zoomCard.setAttribute('aria-hidden', 'true');
+    document.body.append(zoomCard);
+  }
+  let zoomTimer: number | undefined;
+  function hideZoomCard() {
+    window.clearTimeout(zoomTimer);
+    zoomTimer = undefined;
+    if (!zoomCard) return;
+    zoomCard.hidden = true;
+    zoomCard.classList.remove('open');
+  }
+  function positionZoomCard(anchor: HTMLElement) {
+    if (!zoomCard) return;
+    const rect = anchor.getBoundingClientRect();
+    const margin = 12;
+    const cardWidth = Math.min(420, window.innerWidth - margin * 2);
+    zoomCard.style.width = `${cardWidth}px`;
+    zoomCard.hidden = false;
+    const cardHeight = zoomCard.offsetHeight;
+    let left = rect.left - 8;
+    if (left + cardWidth > window.innerWidth - margin) left = window.innerWidth - margin - cardWidth;
+    if (left < margin) left = margin;
+    let top = rect.top - 8;
+    if (top + cardHeight > window.innerHeight - margin) top = Math.max(margin, rect.bottom - cardHeight + 8);
+    if (top < margin) top = margin;
+    zoomCard.style.left = `${Math.round(left)}px`;
+    zoomCard.style.top = `${Math.round(top)}px`;
+    zoomCard.classList.add('open');
+  }
+  function buildJiraSection(summaryText: string, data: Matrix, compact: boolean) {
+    const keys = [...new Set(summaryText.match(/\b[A-Z][A-Z0-9_]+-[1-9]\d*\b/g) ?? [])];
+    const resolvedKeys = keys.filter(key => Object.hasOwn(data.jira, key));
+    if (!resolvedKeys.length) return null;
+    const box = node('div', undefined, compact ? 'jira-section compact' : 'jira-section');
+    if (!compact) box.append(node('span', t('Jira 讀取資訊'), 'cell-section-tag jira-section-label'));
+    for (const key of resolvedKeys) {
+      const issue = data.jira[key];
+      const item = node('div', undefined, 'jira-item');
+      const head = node('div', undefined, 'jira-item-head');
+      head.append(node('span', 'Jira', issue ? 'jira-tag' : 'jira-tag jira-tag-muted'));
+      head.append(node('strong', key, 'jira-key'));
+      if (issue?.status) head.append(node('span', issue.status, 'jira-status-pill'));
+      item.append(head);
+      if (issue) {
+        if (issue.title) item.append(node('span', issue.title, 'jira-title'));
+        if (issue.dueDate) item.append(node('span', `${localize('到期', 'Due')} ${issue.dueDate}`, 'jira-due'));
+      } else {
+        item.append(node('span', t('查無此單或無權限'), 'jira-missing'));
+      }
+      box.append(item);
+    }
+    return box;
+  }
+  function buildWorklogSection(userId: number, date: string, data: Matrix, compact: boolean) {
+    if (data.jiraView !== 'worklog') return null;
+    const day = data.worklogs?.[String(userId)]?.[date];
+    const box = node('div', undefined, compact ? 'jira-section jira-worklog compact' : 'jira-section jira-worklog');
+    if (!compact) box.append(node('span', t('Jira 工時紀錄'), 'cell-section-tag jira-section-label'));
+    if (!day || !day.entries.length) {
+      if (data.jiraState && data.jiraState !== 'ok') return null;
+      const empty = node('div', undefined, 'jira-item-head');
+      empty.append(node('span', 'Jira', 'jira-tag jira-tag-muted'), node('span', '0h', 'jira-missing'));
+      box.append(empty);
+      return box;
+    }
+    const summaryHead = node('div', undefined, 'jira-item-head');
+    summaryHead.append(
+      node('span', compact ? t('Jira 工時') : t('當日合計'), 'jira-tag'),
+      node('strong', formatDuration(day.totalSeconds), 'jira-hours-total'),
+    );
+    box.append(summaryHead);
+    const items = compact ? day.entries.slice(0, 3) : day.entries;
+    for (const entry of items) {
+      const item = node('div', undefined, 'jira-item');
+      const head = node('div', undefined, 'jira-item-head');
+      head.append(node('strong', entry.issueKey, 'jira-key'), node('span', formatDuration(entry.seconds), 'jira-status-pill'));
+      item.append(head);
+      if (entry.issueTitle) item.append(node('span', entry.issueTitle, 'jira-title'));
+      if (!compact && entry.comment) item.append(node('span', entry.comment, 'jira-due'));
+      box.append(item);
+    }
+    if (compact && day.entries.length > 3) {
+      box.append(node('span', localize(`另有 ${day.entries.length - 3} 筆…`, `+${day.entries.length - 3} more…`), 'jira-due'));
+    }
+    return box;
+  }
+  function showIdentityZoomCard(anchor: HTMLElement, row: DailyRow, data: Matrix) {
+    if (!zoomCard) return;
+    const header = node('div', undefined, 'zoom-head');
+    const who = node('div', undefined, 'zoom-who');
+    who.append(node('strong', row.name));
+    header.append(who);
+    if (row.id === currentUser) header.append(node('span', t('本人'), 'badge submitted'));
+    const infoList = node('dl', undefined, 'zoom-identity-list');
+    const entries: [string, string][] = [
+      [t('職能'), row.role || '—'],
+      [t('信箱'), row.email || '—'],
+      [t('組別'), row.team || '—'],
+    ];
+    if (data.jiraView === 'worklog' && data.jiraState === 'ok') {
+      entries.push([t('Jira 工時'), formatDuration(rowTotalSeconds(row.id, data))]);
+    }
+    for (const [term, value] of entries) {
+      const pair = node('div', undefined, 'zoom-identity-row');
+      pair.append(node('dt', term), node('dd', value));
+      infoList.append(pair);
+    }
+    zoomCard.replaceChildren(header, infoList);
+    positionZoomCard(anchor);
+  }
+  function showZoomCard(anchor: HTMLElement, row: DailyRow, date: string, cell: DailyCell, label: string, data: Matrix) {
+    if (!zoomCard) return;
+    const header = node('div', undefined, 'zoom-head');
+    const who = node('div', undefined, 'zoom-who');
+    const meta = [date, row.team, row.project].filter(Boolean).join(' · ');
+    who.append(node('strong', row.name), node('span', meta, 'muted'));
+    header.append(who, node('span', label, `badge ${cell.status}`));
+    const parts: (HTMLElement | string)[] = [header];
+    if (cell.report) {
+      const userSection = node('div', undefined, 'zoom-user-section');
+      userSection.append(node('span', t('同仁填寫日報'), 'cell-section-tag'), node('div', cell.report.summary_content, 'zoom-summary'));
+      parts.push(userSection);
+    }
+    const worklogSection = buildWorklogSection(row.id, date, data, false);
+    if (worklogSection) parts.push(worklogSection);
+    const jiraSection = cell.report ? buildJiraSection(cell.report.summary_content, data, false) : null;
+    if (jiraSection) parts.push(jiraSection);
+    else if (!worklogSection && data.jiraState && data.jiraState !== 'ok' && data.jiraState !== 'unconfigured') {
+      const keys = cell.report ? [...new Set(cell.report.summary_content.match(/\b[A-Z][A-Z0-9_]+-[1-9]\d*\b/g) ?? [])] : [];
+      if (keys.length || data.jiraView === 'worklog') {
+        const noticeBox = node('div', undefined, 'jira-section');
+        noticeBox.append(node('span', t('Jira 讀取資訊'), 'cell-section-tag jira-section-label'), node('p', jiraStateNotice(data.jiraState, data.jiraDetail), 'jira-missing'));
+        parts.push(noticeBox);
+      }
+    }
+    zoomCard.replaceChildren(...parts);
+    positionZoomCard(anchor);
+  }
+  $('matrix').addEventListener('scroll', hideZoomCard, { passive: true });
+  window.addEventListener('scroll', hideZoomCard, { passive: true });
+  window.addEventListener('keydown', event => { if (event.key === 'Escape') hideZoomCard(); });
+
   function openReport(row: DailyRow, date: string, cell: DailyCell) {
+    hideZoomCard();
     const revision = ++reportRevision;
     const isCurrentReport = () => reportDialog.open && revision === reportRevision;
     const reportContent = $('report-content');
@@ -367,9 +605,19 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
         await loadMatrix(appliedQuery, t('日報已儲存。'));
       }, 'stack'));
     } else if (cell.report) {
-      reportContent.append(markdownContent(cell.report.summary_content));
+      const userSection = node('div', undefined, 'zoom-user-section');
+      userSection.append(node('span', t('同仁填寫日報'), 'cell-section-tag'), markdownContent(cell.report.summary_content));
+      reportContent.append(userSection);
     } else {
       reportContent.append(node('p', statusLabels[cell.status]));
+    }
+    if (matrix) {
+      const worklogSection = buildWorklogSection(row.id, date, matrix, false);
+      if (worklogSection) reportContent.append(worklogSection);
+      if (cell.report) {
+        const jiraSection = buildJiraSection(cell.report.summary_content, matrix, false);
+        if (jiraSection) reportContent.append(jiraSection);
+      }
     }
     if (cell.canReadRaw && cell.report) {
       const reportId = cell.report.id;
@@ -417,16 +665,37 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
     }
     if (!reportDialog.open) reportDialog.showModal();
   }
+  function syncSortUrl() {
+    const address = new URL(location.href);
+    if (currentSort && currentSort !== 'name-asc') address.searchParams.set('sort', currentSort);
+    else address.searchParams.delete('sort');
+    history.replaceState(null, '', address);
+    updateWorkbenchLinks();
+  }
   function renderMatrix(data: Matrix) {
+    hideZoomCard();
     const holder = $('matrix');
     const element = node('table', undefined, 'matrix');
     const head = element.createTHead().insertRow();
-    const labels = [t('姓名'), t('職能'), t('信箱'), t('專案')];
-    labels.forEach((label, index) => {
-      const cell = node('th', label, `identity pin-${index}`);
+    const columns: { label: string; key: string; className: string }[] = [
+      { label: t('姓名'), key: 'name', className: 'identity pin-0' },
+      { label: t('組別'), key: 'team', className: 'team-col' },
+    ];
+    for (const col of columns) {
+      const cell = node('th', undefined, col.className);
       cell.scope = 'col';
+      const activeAsc = currentSort === `${col.key}-asc`;
+      const activeDesc = currentSort === `${col.key}-desc`;
+      const indicator = activeAsc ? ' ↑' : activeDesc ? ' ↓' : '';
+      const sortBtn = button(`${col.label}${indicator}`, () => {
+        currentSort = activeAsc ? `${col.key}-desc` : `${col.key}-asc`;
+        if ([...sortFilter.options].some(opt => opt.value === currentSort)) sortFilter.value = currentSort;
+        syncSortUrl();
+        renderMatrix(data);
+      }, 'sort-header');
+      cell.append(sortBtn);
       head.append(cell);
-    });
+    }
     for (const { date, workday, note } of data.calendar) {
       const cell = node('th', date, 'date');
       cell.scope = 'col';
@@ -437,16 +706,34 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
       head.append(cell);
     }
     const body = element.createTBody();
-    for (const row of data.rows) {
+    const sortedRows = sortMatrixRows(data.rows, currentSort, data);
+    for (const row of sortedRows) {
       const tr = body.insertRow();
-      const identity = node('th', row.name, 'identity pin-0');
+      const identity = node('th', undefined, 'identity pin-0');
       identity.scope = 'row';
+      const identityCard = node('div', undefined, 'identity-trigger');
+      identityCard.tabIndex = 0;
+      const nameRow = node('div', undefined, 'identity-name-row');
+      nameRow.append(node('strong', row.name));
+      if (row.role) nameRow.append(node('span', row.role, 'identity-role'));
+      identityCard.append(nameRow);
       if (row.id === currentUser) {
         tr.classList.add('my-row');
-        identity.append(node('small', t('本人')));
+        identityCard.append(node('small', t('本人')));
       }
+      if (data.jiraView === 'worklog' && data.jiraState === 'ok') {
+        identityCard.append(node('small', `${t('合計')} ${formatDuration(rowTotalSeconds(row.id, data))}`, 'row-hours'));
+      }
+      identityCard.addEventListener('mouseenter', () => {
+        window.clearTimeout(zoomTimer);
+        zoomTimer = window.setTimeout(() => showIdentityZoomCard(identityCard, row, data), 90);
+      });
+      identityCard.addEventListener('mouseleave', hideZoomCard);
+      identityCard.addEventListener('focusin', () => showIdentityZoomCard(identityCard, row, data));
+      identityCard.addEventListener('focusout', hideZoomCard);
+      identity.append(identityCard);
       tr.append(identity);
-      [row.role, row.email, row.project].forEach((value, index) => tr.append(node('td', value || '—', `identity pin-${index + 1}`)));
+      tr.append(node('td', row.team || '—', 'team-col'));
       for (const date of data.dates) {
         const cell = row.cells[date];
         const td = node('td', undefined, 'report-cell');
@@ -454,22 +741,27 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
         if (!cell) { td.textContent = '—'; continue; }
         const label = cell.report ? `${statusLabels.submitted} · ${localize(`第 ${cell.report.version} 版`, `Version ${cell.report.version}`)}` : statusLabels[cell.status];
         const badge = node('span', label, `badge ${cell.status}`);
-        const summary = cell.report ? node('span', cell.report.summary_content, 'summary') : undefined;
-        if (cell.canEdit || cell.report) {
+        const worklogSection = buildWorklogSection(row.id, date, data, true);
+        if (cell.canEdit || cell.report || worklogSection) {
           const open = button('', () => openReport(row, date, cell), 'cell-button');
           open.setAttribute('aria-label', `${row.name} ${date} ${label}${localize('，', ', ')}${cell.canEdit ? t('編修日報') : t('查看摘要')}`);
           open.append(badge);
-          if (summary) {
-            open.append(summary);
-            const keys = new Set(cell.report?.summary_content.match(/\b[A-Z][A-Z0-9_]+-[1-9]\d*\b/g) ?? []);
-            for (const key of keys) {
-              if (!Object.hasOwn(data.jira, key)) continue;
-              const issue = data.jira[key];
-              const details = issue
-                ? [key, issue.title, issue.status, issue.dueDate && `${localize('到期', 'Due')} ${issue.dueDate}`].filter(Boolean).join(' · ')
-                : `${key} · ${localize('無法讀取 Jira', 'Jira unavailable')}`;
-              open.append(node('small', details, 'jira-detail'));
-            }
+          if (worklogSection) open.append(worklogSection);
+          if (cell.report) {
+            const userSection = node('div', undefined, 'cell-user-section');
+            userSection.append(node('span', t('日報內容'), 'cell-section-tag'), node('span', cell.report.summary_content, 'summary'));
+            open.append(userSection);
+            const jiraSection = buildJiraSection(cell.report.summary_content, data, true);
+            if (jiraSection) open.append(jiraSection);
+          }
+          if (cell.report || worklogSection) {
+            open.addEventListener('mouseenter', () => {
+              window.clearTimeout(zoomTimer);
+              zoomTimer = window.setTimeout(() => showZoomCard(open, row, date, cell, label, data), 90);
+            });
+            open.addEventListener('mouseleave', hideZoomCard);
+            open.addEventListener('focusin', () => showZoomCard(open, row, date, cell, label, data));
+            open.addEventListener('focusout', hideZoomCard);
           }
           td.append(open);
         } else td.append(badge);
@@ -483,6 +775,7 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
     const controller = new AbortController();
     matrixRequest = controller;
     exportButton.disabled = true;
+    exportCsvButton.disabled = true;
     todayButton.hidden = true;
     matrix = undefined;
     $('matrix').setAttribute('aria-busy', 'true');
@@ -492,17 +785,23 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
       if (controller.signal.aborted) return;
       matrix = data;
       appliedQuery = query;
-      const project = new URLSearchParams(query).get('project') || '';
-      projectFilter.replaceChildren(new Option(t('全部專案'), ''), ...data.projects.map(item => new Option(item.name, String(item.id))));
-      projectFilter.value = project;
+      const params = new URLSearchParams(query);
+      const team = params.get('team') || '';
+      teamFilter.replaceChildren(new Option(t('全部組別'), ''), ...data.teams.map(item => new Option(item.unit ? `${item.unit} / ${item.name}` : item.name, String(item.id))));
+      teamFilter.value = team;
+      currentJiraView = data.jiraView === 'worklog' ? 'worklog' : 'issue';
+      syncViewTabs();
       renderMatrix(data);
       exportButton.disabled = !data.rows.length;
+      exportCsvButton.disabled = !data.rows.length;
       const todayCell = data.rows.find(row => row.id === currentUser)?.cells[today];
       todayButton.hidden = !(todayCell?.canEdit || todayCell?.report);
       const { length: people } = data.rows;
       const { length: days } = data.dates;
       const count = localize(`${people} 人 · ${days} 天`, `${people} ${people === 1 ? 'person' : 'people'} · ${days} ${days === 1 ? 'day' : 'days'}`);
-      message(dailyFeedback, success ? `${success} ${count}` : count);
+      const jiraNotice = jiraStateNotice(data.jiraState, data.jiraDetail);
+      const summaryMessage = [success, count, jiraNotice].filter(Boolean).join(' · ');
+      message(dailyFeedback, summaryMessage, Boolean(jiraNotice));
     } catch (error) {
       if (!controller.signal.aborted) {
         $('matrix').replaceChildren();
@@ -512,27 +811,83 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
       if (!controller.signal.aborted) $('matrix').setAttribute('aria-busy', 'false');
     }
   }
-  dailyFilter.addEventListener('submit', event => {
-    event.preventDefault();
+  function applyDailyFilters(pushHistory = false) {
     if (startFilter.value > endFilter.value) { message(dailyFeedback, t('開始日期須早於或等於結束日期。'), true); return; }
     const query = new URLSearchParams({ start: startFilter.value, end: endFilter.value });
-    if (projectFilter.value) query.set('project', projectFilter.value);
+    if (teamFilter.value) query.set('team', teamFilter.value);
+    if (currentJiraView === 'worklog') query.set('jiraView', 'worklog');
     const address = new URL(location.href);
+    address.pathname = currentJiraView === 'worklog' ? workbenchPaths.worklog : workbenchPaths.daily;
     address.searchParams.set('start', startFilter.value);
     address.searchParams.set('end', endFilter.value);
-    if (projectFilter.value) address.searchParams.set('project', projectFilter.value);
-    else address.searchParams.delete('project');
-    history.replaceState(null, '', address);
+    address.searchParams.delete('project');
+    address.searchParams.delete('jiraView');
+    if (teamFilter.value) address.searchParams.set('team', teamFilter.value);
+    else address.searchParams.delete('team');
+    if (currentSort && currentSort !== 'name-asc') address.searchParams.set('sort', currentSort);
+    else address.searchParams.delete('sort');
+    if (pushHistory) history.pushState(null, '', address);
+    else history.replaceState(null, '', address);
+    syncViewTabs();
     updateWorkbenchLinks();
     void loadMatrix(String(query));
+  }
+  dailyFilter.addEventListener('submit', event => {
+    event.preventDefault();
+    applyDailyFilters();
+  });
+  sortFilter.addEventListener('change', () => {
+    currentSort = sortFilter.value;
+    syncSortUrl();
+    if (matrix) renderMatrix(matrix);
+  });
+  teamFilter.addEventListener('change', () => applyDailyFilters());
+  for (const link of viewLinks) {
+    link.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const targetView = link.dataset.jiraView === 'worklog' ? 'worklog' : 'issue';
+      if (targetView === currentJiraView) return;
+      currentJiraView = targetView;
+      applyDailyFilters(true);
+    });
+  }
+  window.addEventListener('popstate', () => {
+    if (!document.getElementById('daily')) return;
+    const params = new URLSearchParams(location.search);
+    currentJiraView = location.pathname === workbenchPaths.worklog || params.get('jiraView') === 'worklog' ? 'worklog' : 'issue';
+    startFilter.value = params.get('start') || shift(today, -6);
+    endFilter.value = params.get('end') || today;
+    currentSort = params.get('sort') || 'name-asc';
+    if ([...sortFilter.options].some(opt => opt.value === currentSort)) sortFilter.value = currentSort;
+    syncViewTabs();
+    const query = new URLSearchParams({ start: startFilter.value, end: endFilter.value });
+    const team = params.get('team');
+    if (team && /^\d+$/.test(team)) query.set('team', team);
+    if (currentJiraView === 'worklog') query.set('jiraView', 'worklog');
+    updateWorkbenchLinks();
+    void loadMatrix(String(query));
+  });
+  copyViewLinkButton.onclick = () => void run(copyViewLinkButton, dailyFeedback, async () => {
+    if (!navigator.clipboard) throw new RequestError(t('請使用系統的複製指令。'), 400);
+    await navigator.clipboard.writeText(location.href);
+    message(dailyFeedback, t('已複製目前視角連結。'));
   });
   exportButton.onclick = () => {
     const current = matrix;
     if (!current) return;
     void run(exportButton, dailyFeedback, async () => {
-      exportMatrix(current, locale);
+      exportMatrix({ ...current, rows: sortMatrixRows(current.rows, currentSort, current) }, locale);
       message(dailyFeedback, t('已下載目前範圍的 Excel。'));
     }, t('正在匯出 Excel…'));
+  };
+  exportCsvButton.onclick = () => {
+    const current = matrix;
+    if (!current) return;
+    void run(exportCsvButton, dailyFeedback, async () => {
+      exportMatrixCsv({ ...current, rows: sortMatrixRows(current.rows, currentSort, current) }, locale);
+      message(dailyFeedback, t('已下載目前範圍的 CSV。'));
+    }, t('正在匯出 CSV…'));
   };
   const todayButton = $<HTMLButtonElement>('today-report');
   todayButton.onclick = () => void run(todayButton, dailyFeedback, async () => {
@@ -548,8 +903,9 @@ function setupDaily(today: string, currentUser: number, stamp: Stamp) {
   const initialQuery = new URLSearchParams({ start: startFilter.value || shift(today, -6), end: endFilter.value || today });
   startFilter.value = initialQuery.get('start')!;
   endFilter.value = initialQuery.get('end')!;
-  const initialProject = urlFilters.get('project');
-  if (initialProject && /^\d+$/.test(initialProject)) initialQuery.set('project', initialProject);
+  const initialTeam = urlFilters.get('team');
+  if (initialTeam && /^\d+$/.test(initialTeam)) initialQuery.set('team', initialTeam);
+  if (currentJiraView === 'worklog') initialQuery.set('jiraView', 'worklog');
   appliedQuery = String(initialQuery);
   void loadMatrix(appliedQuery);
 }
@@ -748,7 +1104,18 @@ function setupWeekly(defaultWeek: string, stamp: Stamp) {
       block.append(section(t('草稿候選'), regenerate, generationStatus, suggestions));
       showSuggestions(detail.suggestions);
     } else {
-      block.append(node('p', detail.content || t('這份週報沒有內容。'), 'document-text'));
+      if (detail.content) {
+        block.append(markdownContent(detail.content));
+      } else if (detail.suggestions?.markdown) {
+        block.append(
+          node('p', t('組長尚未編輯正式週報，以下為系統整理的 AI 草稿預覽：'), 'muted'),
+          markdownContent(detail.suggestions.markdown),
+        );
+      } else {
+        block.append(node('p', detail.suggestions
+          ? t('此週尚無可納入的日報項目，若後來有補交可按「重新產生候選」。')
+          : t('這份週報沒有內容。'), 'muted'));
+      }
       if (list?.teams.find(team => team.id === detail.team_id)?.canGenerate) {
         const regenerate = button(t('重新產生候選'), () => {
           if (!busy) void generateDraft(detail.team_id, regenerate, feedback);
@@ -795,6 +1162,20 @@ function setupWeekly(defaultWeek: string, stamp: Stamp) {
 interface LeaveRow { business_date: string; minutes: number; version: number }
 interface TokenRow { id: number; label: string; created_at: string; revoked_at: string | null }
 interface JiraStatus { configured: boolean; staleCredentials: boolean; email?: string; personalUrl: string | null; effectiveUrl: string | null; source: 'personal' | 'global' | 'environment' | 'unset' }
+interface JiraVerification { ok: boolean; state: JiraLookupState; mode?: 'classic' | 'scoped'; status?: number; detail?: string }
+function jiraVerificationMessage(result: JiraVerification, prefix = '') {
+  if (result.ok) {
+    return `${prefix}${result.mode === 'scoped' ? t('Jira 連線驗證成功（Scoped Token Gateway）。') : t('Jira 連線驗證成功。')}`;
+  }
+  const suffix = result.detail ? ` (${result.detail})` : '';
+  switch (result.state) {
+    case 'stale': return `${prefix}${t('Jira 網址已變更，請重新儲存憑證。')}`;
+    case 'unconfigured': return `${prefix}${t('尚未設定個人憑證或 Jira 網址。')}`;
+    case 'auth_failed': return `${prefix}${t('Jira 驗證失敗（401），請確認帳號信箱與 API Token 是否正確。')}`;
+    case 'forbidden': return `${prefix}${t('Jira 權限不足（403），若使用 Scoped Token 請確認已勾選 read:jira-work。')}`;
+    default: return `${prefix}${t('無法連線至 Jira 站台，請確認網址或稍後再試。')}${suffix}`;
+  }
+}
 
 function setupPersonal(today: string, zone: string, email: string) {
   return () => {
@@ -850,6 +1231,11 @@ function setupPersonal(today: string, zone: string, email: string) {
     const jiraToken = input('token', 'password');
     jiraToken.autocomplete = 'new-password';
     const jiraState = node('p', '', 'muted');
+    const testConnection = button(t('測試 Jira 連線'), () => void run(testConnection, jiraFeedback, async () => {
+      const result = await api<JiraVerification>('/api/me/jira/test', 'POST');
+      message(jiraFeedback, jiraVerificationMessage(result), !result.ok);
+    }));
+    testConnection.hidden = true;
     const remove = button(t('移除 Jira 憑證'), () => {
       if (!window.confirm(t('要移除個人 Jira 憑證？'))) return;
       void run(remove, jiraFeedback, async () => {
@@ -858,7 +1244,9 @@ function setupPersonal(today: string, zone: string, email: string) {
       });
     });
     remove.hidden = true;
-    async function loadJira(success = '') {
+    const jiraActions = node('div', undefined, 'actions');
+    jiraActions.append(testConnection, remove);
+    async function loadJira(feedbackMessage = '', isError = false) {
       const jira = await api<JiraStatus>('/api/me/jira');
       const configured = localize(`已設定${jira.email ? `（${jira.email}）` : ''}`, `Configured${jira.email ? ` (${jira.email})` : ''}`);
       const credentialState = jira.staleCredentials ? t('Jira 網址已變更，請重新儲存憑證。') : jira.configured ? configured : t('尚未設定個人憑證');
@@ -866,19 +1254,24 @@ function setupPersonal(today: string, zone: string, email: string) {
       jiraState.textContent = `${credentialState} · ${t('目前使用')}：${jira.effectiveUrl ?? t('未設定')}（${sourceLabel}）`;
       jiraUrl.value = jira.personalUrl ?? '';
       jiraEmail.value = jira.email ?? email;
+      testConnection.hidden = !jira.effectiveUrl;
       remove.hidden = !jira.configured && !jira.staleCredentials;
-      message(jiraFeedback, success);
+      message(jiraFeedback, feedbackMessage, isError);
     }
     const jiraUrlForm = form([field(t('個人 Jira Base URL（留空使用預設）'), jiraUrl)], t('儲存 Jira 網址'), jiraFeedback, async ({ baseUrl }) => {
       await api('/api/me/jira/url', 'PUT', { baseUrl: String(baseUrl).trim() || null });
       await loadJira(t('Jira 網址已儲存。'));
     });
     const credentialsForm = form([field(t('Jira 帳號信箱'), jiraEmail), field('Jira API Token', jiraToken)], t('儲存憑證'), jiraFeedback, async values => {
-      await api('/api/me/jira', 'PUT', { email: values.email, token: values.token });
+      const saved = await api<{ ok: true; verification?: JiraVerification }>('/api/me/jira', 'PUT', { email: values.email, token: values.token });
       jiraToken.value = '';
-      await loadJira(t('Jira 憑證已儲存。'));
+      const v = saved.verification;
+      await loadJira(
+        v ? jiraVerificationMessage(v, localize('Jira 憑證已儲存，', 'Jira credentials saved. ')) : t('Jira 憑證已儲存。'),
+        Boolean(v && !v.ok),
+      );
     });
-    const jira = section(t('Jira 設定'), jiraState, jiraUrlForm, credentialsForm, remove, jiraFeedback);
+    const jira = section(t('Jira 設定'), jiraState, jiraUrlForm, credentialsForm, jiraActions, jiraFeedback);
 
     const intentFeedback = status();
     const intentResults = node('div');
@@ -1162,24 +1555,46 @@ function setupAdmin(today: string, defaultWeek: string, zone: string, stamp: Sta
     const createTeam = form([field(t('所屬單位'), select('unitId', options(units))), field(t('小組名稱'), input('name', 'text'))], t('新增小組'), feedback, mutation('/api/admin/teams', 'POST', ({ name, unitId }) => ({ name, unitId: Number(unitId) }), t('小組已新增。')));
     const projectEditor = node('div');
     function projectForm(project?: AdminProject) {
-      projectEditor.replaceChildren(form([field(t('專案名稱'), input('name', 'text', project?.name)), field(t('大主管收件信箱'), input('escalationEmail', 'email', project?.escalation_email ?? '', false))], project ? t('儲存專案') : t('新增專案'), feedback,
-        mutation(project ? `/api/admin/projects/${project.id}` : '/api/admin/projects', project ? 'PUT' : 'POST', values => ({ name: values.name, escalationEmail: values.escalationEmail || null }), project ? t('專案已更新。') : t('專案已新增。'))));
+      projectEditor.replaceChildren(form([field(t('專案名稱'), input('name', 'text', project?.name))], project ? t('儲存專案') : t('新增專案'), feedback,
+        mutation(project ? `/api/admin/projects/${project.id}` : '/api/admin/projects', project ? 'PUT' : 'POST', values => ({ name: values.name }), project ? t('專案已更新。') : t('專案已新增。'))));
       if (project) projectEditor.append(button(t('取消編輯'), () => projectForm()));
     }
     projectForm();
-    const projectList = table([t('專案'), t('大主管收件信箱'), t('操作')], data.projects.map(project => [project.name, project.escalation_email || t('使用全公司預設'), button(t('編輯'), () => { projectForm(project); projectEditor.querySelector('input')?.focus(); })]));
+    const projectList = table([t('專案'), t('操作')], data.projects.map(project => [project.name, button(t('編輯'), () => { projectForm(project); projectEditor.querySelector('input')?.focus(); })]));
     const organization = group('單位、小組與專案', section(t('單位'), createUnit, unitsList), section(t('小組'), createTeam, teamsList), section(t('專案'), projectEditor, projectList));
 
     const userOptions = options(data.users.filter(user => user.is_active).map(user => [user.id, localize(`${user.name}（${user.email}）`, `${user.name} (${user.email})`)]));
     const teamOptions = options(teams);
+    const personLabel = (id: number) => {
+      const user = users.get(id);
+      return user ? `${user.name}（${user.email}）` : '—';
+    };
     function assignmentPanel(lead: boolean) {
       const fields = [field(lead ? t('組長') : t('人員'), select('userId', userOptions)), field(t('小組'), select('teamId', teamOptions))];
       if (!lead) fields.push(field(t('專案'), select('projectId', options(projects))));
       fields.push(field(t('生效日'), input('effectiveFrom', 'date', today)));
       const path = lead ? '/api/admin/team-leads' : '/api/admin/assignments';
-      const headers = [lead ? t('組長') : t('人員'), t('小組'), ...(lead ? [] : [t('專案')]), t('生效日'), t('結束日（不含）')];
-      const history = (lead ? data.leads : data.memberships).map(entry => [users.get(entry.user_id)?.name ?? '—', teams.get(entry.team_id) ?? '—', ...(lead ? [] : [projects.get(entry.project_id!) ?? '—']), entry.effective_from, entry.effective_to ?? '—']);
-      return section(lead ? t('組長指派') : t('成員指派與調組'), form(fields, t('儲存指派'), feedback, mutation(path, 'POST', ({ userId, teamId, projectId, effectiveFrom }) => ({ userId: Number(userId), teamId: Number(teamId), effectiveFrom, ...(lead ? {} : { projectId: Number(projectId) }) }), t('指派已生效或排定。'))), table(headers, history));
+      const allEntries = lead ? data.leads : data.memberships;
+      const activeEntries = allEntries.filter(entry => entry.effective_from <= today && (!entry.effective_to || entry.effective_to > today));
+      const activeHeaders = [lead ? t('目前組長') : t('目前成員'), t('小組'), ...(lead ? [] : [t('專案')]), t('生效日')];
+      const activeRows = activeEntries.map(entry => [personLabel(entry.user_id), teams.get(entry.team_id) ?? '—', ...(lead ? [] : [projects.get(entry.project_id!) ?? '—']), entry.effective_from]);
+      const historyHeaders = [lead ? t('組長') : t('人員'), t('小組'), ...(lead ? [] : [t('專案')]), t('生效日'), t('結束日（不含）')];
+      const historyRows = allEntries.map(entry => [personLabel(entry.user_id), teams.get(entry.team_id) ?? '—', ...(lead ? [] : [projects.get(entry.project_id!) ?? '—']), entry.effective_from, entry.effective_to ?? '—']);
+      const historyDetails = node('details');
+      historyDetails.append(
+        node('summary', localize(`歷史與排定紀錄（${historyRows.length} 筆）`, `History & scheduled (${historyRows.length})`)),
+        table(historyHeaders, historyRows),
+      );
+      const help = node('p', lead
+        ? t('僅在更換組長時才會自動結束前任任期；若指派同一人則維持原紀錄不重複切分。')
+        : t('調動小組或專案時會自動結束舊指派；僅在異動時才會填入結束日。'), 'muted');
+      return section(
+        lead ? t('組長指派') : t('成員指派與調組'),
+        help,
+        form(fields, t('儲存指派'), feedback, mutation(path, 'POST', ({ userId, teamId, projectId, effectiveFrom }) => ({ userId: Number(userId), teamId: Number(teamId), effectiveFrom, ...(lead ? {} : { projectId: Number(projectId) }) }), t('指派已生效或排定。'))),
+        table(activeHeaders, activeRows),
+        historyDetails,
+      );
     }
     const assignments = group('人員與組長指派', assignmentPanel(false), assignmentPanel(true));
 
@@ -1229,13 +1644,18 @@ function setupAdmin(today: string, defaultWeek: string, zone: string, stamp: Sta
     cycle.addEventListener('toggle', () => { if (cycle.open && !loadedWeek) refreshCycle.click(); });
 
     const settings = data.settings;
+    const activePms = data.users.filter(user => user.is_active && user.is_pm);
+    const pmNote = node('p', localize(
+      `大主管彙整信會自動寄給所有啟用中的大 PM（${activePms.map(u => `${u.name} ${u.email}`).join('、') || '尚未設定'}），下方可額外指定收件信箱。`,
+      `Escalation digests are sent to all active Senior PMs (${activePms.map(u => `${u.name} ${u.email}`).join(', ') || 'none configured'}). Add an optional extra recipient below.`,
+    ), 'muted');
     const reminderSettings = form([
       field(t('開始追蹤日'), input('enabled_from', 'date', settings.enabled_from ?? '', false)),
       field(t('當日首催'), input('first_time', 'time', settings.first_time)),
       field(t('次一工作日二催'), input('second_time', 'time', settings.second_time)),
       field(t('次一工作日通知組長'), input('lead_time', 'time', settings.lead_time)),
       field(t('第三個工作日通知大主管'), input('escalation_time', 'time', settings.escalation_time)),
-      field(t('預設大主管收件信箱'), input('escalation_email', 'email', settings.escalation_email ?? '', false)),
+      field(t('額外大主管收件信箱（選填）'), input('escalation_email', 'email', settings.escalation_email ?? '', false)),
     ], t('儲存催繳設定'), feedback, mutation('/api/admin/notifications', 'PUT', values => values, t('催繳設定已更新。')));
     const reminderFeedback = status();
     const preview = node('div');
@@ -1262,7 +1682,7 @@ function setupAdmin(today: string, defaultWeek: string, zone: string, stamp: Sta
     });
     previewForm.append(sendTest);
     const queue = table([t('報表日期'), t('階段'), t('收件人'), t('狀態'), t('處理結果')], data.notifications.map(item => [item.report_date ?? '—', stages[item.stage] ?? item.stage, item.recipient ?? '—', deliveries[item.status] ?? item.status, item.last_error ?? '—']), t('目前沒有待處理或異常寄送紀錄。'));
-    const reminders = group('催繳與寄送紀錄', section(t('催繳時程'), node('p', localize(`通知時間使用 ${zone}。`, `Notifications use the ${zone} time zone.`), 'muted'), reminderSettings), section(t('預覽與測試'), previewForm, reminderFeedback, preview), section(t('寄送追蹤'), queue));
+    const reminders = group('催繳與寄送紀錄', section(t('催繳時程'), node('p', localize(`通知時間使用 ${zone}。`, `Notifications use the ${zone} time zone.`), 'muted'), pmNote, reminderSettings), section(t('預覽與測試'), previewForm, reminderFeedback, preview), section(t('寄送追蹤'), queue));
     const jiraBaseUrl = input('baseUrl', 'url', '', false);
     jiraBaseUrl.placeholder = 'https://company.atlassian.net';
     const jiraSettingsFeedback = status();

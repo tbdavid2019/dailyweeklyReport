@@ -174,14 +174,15 @@ test('an English reply to a dated reminder saves the original date after mailbox
 test('a third-day preview groups projects by recipient and omits received reports and full-day leave', async t => {
   const env = await database(t);
   await env.DB.batch([
-    env.DB.prepare(`INSERT INTO users (id, name, email) VALUES (1, 'Alpha', 'a@company.example'), (2, 'Beta', 'b@company.example'),
-      (3, 'Submitted', 'c@company.example'), (4, 'Exempt', 'd@company.example'), (5, 'Directed', 'e@company.example')`),
+    env.DB.prepare(`INSERT INTO users (id, name, email, is_pm) VALUES (1, 'Alpha', 'a@company.example', 0), (2, 'Beta', 'b@company.example', 0),
+      (3, 'Submitted', 'c@company.example', 0), (4, 'Exempt', 'd@company.example', 0), (5, 'Directed', 'e@company.example', 0),
+      (6, 'Senior PM', 'pm@company.example', 1)`),
     env.DB.prepare(`INSERT INTO org_units (id, name) VALUES (1, 'Unit')`),
-    env.DB.prepare(`INSERT INTO teams (id, unit_id, name) VALUES (1, 1, 'Team')`),
-    env.DB.prepare(`INSERT INTO projects (id, name, escalation_email) VALUES (1, 'Zulu', NULL), (2, 'Alpha', NULL), (3, 'Assigned', 'owner@company.example')`),
+    env.DB.prepare(`INSERT INTO teams (id, unit_id, name) VALUES (1, 1, 'Team Beta'), (2, 1, 'Team Alpha')`),
+    env.DB.prepare(`INSERT INTO projects (id, name, escalation_email) VALUES (1, 'Zulu', NULL), (2, 'Alpha', NULL), (3, 'Assigned', NULL)`),
     env.DB.prepare(`INSERT INTO team_memberships (user_id, team_id, project_id, effective_from, changed_by)
-      VALUES (1, 1, 1, '2026-02-06', 1), (2, 1, 2, '2026-02-06', 1), (3, 1, 1, '2026-02-06', 1),
-      (4, 1, 2, '2026-02-06', 1), (5, 1, 3, '2026-02-06', 1)`),
+      VALUES (1, 1, 1, '2026-02-06', 1), (2, 2, 2, '2026-02-06', 1), (3, 1, 1, '2026-02-06', 1),
+      (4, 2, 2, '2026-02-06', 1), (5, 2, 3, '2026-02-06', 1)`),
     env.DB.prepare(`INSERT INTO calendar_imports (id, year, source, checksum) VALUES (1, 2026, 'fixture', 'a')`),
     env.DB.prepare(`INSERT INTO calendar_days (date, is_workday, import_id)
       VALUES ('2026-02-06', 1, 1), ('2026-02-07', 1, 1), ('2026-02-08', 0, 1), ('2026-02-09', 0, 1), ('2026-02-10', 1, 1)`),
@@ -202,9 +203,8 @@ test('a third-day preview groups projects by recipient and omits received report
   assert.equal(second.mail.subject, '[補交提醒 | Daily report overdue] 02/06 - Alpha');
   assert.equal(second.mail.replyTo, 'report+2026-02-06@reports.example');
   const escalations = (await previewReminders(env, '2026-02-10')).filter(notice => notice.stage === 'escalation');
-  assert.equal(escalations.length, 2);
-  assert.match(escalations.find(notice => notice.recipient === 'manager@company.example')!.mail.text, /Alpha\n- Beta\n\nZulu\n- Alpha$/);
-  assert.match(escalations.find(notice => notice.recipient === 'owner@company.example')!.mail.text, /Assigned\n- Directed$/);
+  assert.deepEqual(escalations.map(notice => notice.recipient).sort(), ['manager@company.example', 'pm@company.example']);
+  assert.match(escalations[0].mail.text, /Team Alpha\n- Beta\n- Directed\n\nTeam Beta\n- Alpha$/);
   assert.equal((await env.DB.prepare('SELECT count(*) AS count FROM notifications').first<{ count: number }>())?.count, 0);
 });
 

@@ -1,3 +1,4 @@
+import { cached, invalidateNamespace } from './cache';
 import { addDays, businessDate, isDate, localInstant, weekStart } from './calendar';
 import { AppError, sha256 } from './db';
 import { appTimezone, type Env } from './env';
@@ -222,8 +223,10 @@ async function writeReport(env: Env, actor: Actor, input: ReportInput, channel: 
     Number(!window), ...access.args, version, userId, date,
     ...(key ? [key.source, key.actorId, key.requestId] : []), version,
   );
-  return versionedWrite(env.DB, { mutation, access, window, key, timestamp,
+  const report = await versionedWrite<Report>(env.DB, { mutation, access, window, key, timestamp,
     destination: { table: 'reports', columns: reportColumns, where, args: [userId, date] } });
+  invalidateNamespace(env, 'matrix', 'weekly');
+  return report;
 }
 
 export async function readRaw(env: Env, actor: Actor, id: number): Promise<{ raw_content: string | null }> {
@@ -315,8 +318,10 @@ async function writeLeave(env: Env, actor: Actor, input: LeaveInput, key?: Recei
     actor.id, date, minutes, JSON.stringify(intervals), timestamp, Number(!window), ...access.args,
     version, actor.id, date, ...(key ? [key.source, key.actorId, key.requestId] : []), version,
   );
-  return versionedWrite(env.DB, { mutation, access, window, key, timestamp,
+  const leave = await versionedWrite<Leave>(env.DB, { mutation, access, window, key, timestamp,
     destination: { table: 'leave_days', columns: leaveColumns, where, args: [actor.id, date] } });
+  invalidateNamespace(env, 'matrix', 'weekly');
+  return leave;
 }
 
 interface Cell {
@@ -348,11 +353,13 @@ function effective(period: { effective_from: string; effective_to: string | null
   return period.effective_from <= date && (period.effective_to === null || period.effective_to > date);
 }
 
-export async function getMatrix(env: Env, actor: Actor, start: string, end: string, project?: number) {
+export async function getMatrix(env: Env, actor: Actor, start: string, end: string, project?: number, team?: number) {
   validateDate(start);
   validateDate(end);
-  if (end < start || (project !== undefined && (!Number.isSafeInteger(project) || project < 1))) {
-    throw new AppError(400, '無效的日期範圍或專案');
+  if (end < start ||
+      (project !== undefined && (!Number.isSafeInteger(project) || project < 1)) ||
+      (team !== undefined && (!Number.isSafeInteger(team) || team < 1))) {
+    throw new AppError(400, '無效的日期範圍、專案或組別');
   }
   const dates = [start];
   while (dates[dates.length - 1] < end) dates.push(addDays(dates[dates.length - 1], 1));
@@ -360,37 +367,57 @@ export async function getMatrix(env: Env, actor: Actor, start: string, end: stri
   const timeZone = appTimezone(env);
   const today = businessDate(timeZone, now);
   const earliest = addDays(today, -7);
-  const [userRows, projectRows, membershipRows, leadRows, reportRows, leaveRows, calendarRows, settingRows] = await env.DB.batch([
-    env.DB.prepare(`SELECT id, name, email, role, is_active FROM users AS u WHERE is_active = 1 OR EXISTS (
-      SELECT 1 FROM reports WHERE user_id = u.id AND report_date BETWEEN ? AND ?) ORDER BY name, id`).bind(start, end),
-    env.DB.prepare('SELECT id, name FROM projects ORDER BY name, id'),
-    env.DB.prepare(`SELECT user_id, team_id, project_id, effective_from, effective_to FROM team_memberships
-      WHERE effective_from <= ? AND (effective_to IS NULL OR effective_to > ?) ORDER BY effective_from`).bind(end, start),
-    env.DB.prepare(`SELECT team_id, effective_from, effective_to FROM team_leads
-      WHERE user_id = ? AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)`).bind(actor.id, end, start),
-    env.DB.prepare(`SELECT id, user_id, report_date, summary_content, version FROM reports WHERE report_date BETWEEN ? AND ?`).bind(start, end),
-    env.DB.prepare('SELECT user_id, business_date, minutes FROM leave_days WHERE business_date BETWEEN ? AND ? AND minutes = 480').bind(start, end),
-    env.DB.prepare('SELECT date, is_workday, note FROM calendar_days WHERE date BETWEEN ? AND ?').bind(start, end),
-    env.DB.prepare('SELECT first_time FROM report_settings WHERE id = 1'),
-  ]);
-  const projects = projectRows.results as { id: number; name: string }[];
-  const projectNames = new Map(projects.map(({ id, name }) => [id, name]));
-  const memberships = byUser(membershipRows.results as Membership[]);
-  const leads = leadRows.results as Pick<Membership, 'team_id' | 'effective_from' | 'effective_to'>[];
-  const reports = byUser(reportRows.results as (NonNullable<Cell['report']> & { user_id: number; report_date: string })[]);
-  const leave = byUser(leaveRows.results as Pick<Leave, 'user_id' | 'business_date'>[]);
-  const days = new Map((calendarRows.results as { date: string; is_workday: number; note: string }[]).map(row => [row.date, row]));
-  const calendar = dates.map(date => {
-    const day = days.get(date);
-    return { date, workday: day ? day.is_workday === 1 : null, note: day?.note ?? '' };
+  const snapshot = await cached(env, 'matrix', `${start}:${end}`, 30_000, async () => {
+    const [userRows, projectRows, teamRows, membershipRows, leadRows, reportRows, leaveRows, calendarRows, settingRows] = await env.DB.batch([
+      env.DB.prepare(`SELECT id, name, email, role, is_active FROM users AS u WHERE is_active = 1 OR EXISTS (
+        SELECT 1 FROM reports WHERE user_id = u.id AND report_date BETWEEN ? AND ?) ORDER BY name, id`).bind(start, end),
+      env.DB.prepare('SELECT id, name FROM projects ORDER BY name, id'),
+      env.DB.prepare('SELECT t.id, t.name, u.name AS unit FROM teams t JOIN org_units u ON u.id = t.unit_id ORDER BY u.name, t.name, t.id'),
+      env.DB.prepare(`SELECT user_id, team_id, project_id, effective_from, effective_to FROM team_memberships
+        WHERE effective_from <= ? AND (effective_to IS NULL OR effective_to > ?) ORDER BY effective_from`).bind(end, start),
+      env.DB.prepare(`SELECT user_id, team_id, effective_from, effective_to FROM team_leads
+        WHERE effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)`).bind(end, start),
+      env.DB.prepare(`SELECT id, user_id, report_date, summary_content, version FROM reports WHERE report_date BETWEEN ? AND ?`).bind(start, end),
+      env.DB.prepare('SELECT user_id, business_date, minutes FROM leave_days WHERE business_date BETWEEN ? AND ? AND minutes = 480').bind(start, end),
+      env.DB.prepare('SELECT date, is_workday, note FROM calendar_days WHERE date BETWEEN ? AND ?').bind(start, end),
+      env.DB.prepare('SELECT first_time FROM report_settings WHERE id = 1'),
+    ]);
+    const projects = projectRows.results as { id: number; name: string }[];
+    const teams = teamRows.results as { id: number; name: string; unit: string }[];
+    const projectNames = new Map(projects.map(({ id, name }) => [id, name]));
+    const teamNames = new Map(teams.map(({ id, name, unit }) => [id, unit ? `${unit} / ${name}` : name]));
+    const days = new Map((calendarRows.results as { date: string; is_workday: number; note: string }[]).map(row => [row.date, row]));
+    const calendar = dates.map(date => {
+      const day = days.get(date);
+      return { date, workday: day ? day.is_workday === 1 : null, note: day?.note ?? '' };
+    });
+    const settings = settingRows.results[0] as { first_time: string } | undefined;
+    return {
+      users: userRows.results as (Pick<Actor, 'id' | 'name' | 'email' | 'role'> & { is_active: number })[],
+      projects,
+      teams,
+      projectNames,
+      teamNames,
+      memberships: byUser(membershipRows.results as Membership[]),
+      allLeads: leadRows.results as (Pick<Membership, 'team_id' | 'effective_from' | 'effective_to'> & { user_id: number })[],
+      reports: byUser(reportRows.results as (NonNullable<Cell['report']> & { user_id: number; report_date: string })[]),
+      leave: byUser(leaveRows.results as Pick<Leave, 'user_id' | 'business_date'>[]),
+      days,
+      calendar,
+      firstTime: settings?.first_time ?? '17:30',
+    };
   });
-  const settings = settingRows.results[0] as { first_time: string } | undefined;
-  const dueToday = now >= localInstant(today, settings?.first_time ?? '17:30', timeZone);
+  const { projects, teams, projectNames, teamNames, memberships, allLeads, reports, leave, days, calendar, firstTime } = snapshot;
+  const leads = allLeads.filter(lead => lead.user_id === actor.id);
+  const dueToday = now >= localInstant(today, firstTime, timeZone);
   const rows = [];
-  for (const { id, name, email, role, is_active: active } of userRows.results as (Pick<Actor, 'id' | 'name' | 'email' | 'role'> & { is_active: number })[]) {
+  for (const { id, name, email, role, is_active: active } of snapshot.users) {
     const periods = memberships.get(id) ?? [];
-    const visiblePeriods = project === undefined ? periods : periods.filter(period => period.project_id === project);
-    if (project !== undefined && !visiblePeriods.length) continue;
+    const visiblePeriods = periods.filter(period =>
+      (project === undefined || period.project_id === project) &&
+      (team === undefined || period.team_id === team),
+    );
+    if ((project !== undefined || team !== undefined) && !visiblePeriods.length) continue;
     const submitted = new Map(reports.get(id)?.map(report => [report.report_date, report]));
     const exempt = new Set(leave.get(id)?.map(record => record.business_date));
     const privileged = id === actor.id || actor.is_pm === 1;
@@ -398,7 +425,7 @@ export async function getMatrix(env: Env, actor: Actor, start: string, end: stri
     let inactiveReportVisible = false;
     for (const date of dates) {
       const membership = visiblePeriods.find(period => effective(period, date));
-      const visible = project === undefined || membership !== undefined;
+      const visible = (project === undefined && team === undefined) || membership !== undefined;
       const report = visible ? submitted.get(date) : undefined;
       const workday = days.get(date)?.is_workday;
       const canEdit = Boolean(visible && active && (report || (membership && workday === 1)) && date >= earliest && date <= today &&
@@ -418,9 +445,10 @@ export async function getMatrix(env: Env, actor: Actor, start: string, end: stri
     }
     if (!active && !inactiveReportVisible) continue;
     const names = new Set(visiblePeriods.map(period => projectNames.get(period.project_id)));
-    rows.push({ id, name, email, role, project: [...names].join(' / '), cells });
+    const userTeams = new Set(visiblePeriods.map(period => teamNames.get(period.team_id)));
+    rows.push({ id, name, email, role, project: [...names].join(' / '), team: [...userTeams].join(' / '), cells });
   }
-  return { dates, calendar, projects, rows };
+  return { dates, calendar, projects, teams, rows };
 }
 
 interface IntentInput {
