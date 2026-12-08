@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-08
+
+- Switched `LLM_BASE_URL` in `wrangler.toml` from `https://llm.aiurl.tw/v1` to `https://llm.glsoft.ai/v1` to restore inbound email and weekly summary LLM processing.
+- Updated `currentMessage()` in `src/reports.ts` (and added a regression test in `test/reports.test.ts`) to strip Traditional Chinese Gmail reply attribution headers (`...於 ...寫道：`) before sending reply text to the LLM.
+- 將 `wrangler.toml` 的 `LLM_BASE_URL` 由 `https://llm.aiurl.tw/v1` 切換至 `https://llm.glsoft.ai/v1`，修復回信處理與週報摘要的 LLM 連線異常。
+- 更新 `src/reports.ts` 的 `currentMessage()`（並於 `test/reports.test.ts` 補上回歸測試），支援清除 Gmail 繁體中文回覆引文標頭（`...於 ...寫道：`），避免將回信時間戳誤傳給 LLM。
+
 ## 2026-12-03
 
 - Added a remote SQLite HTTP bridge (`server/sqlite-bridge.mjs`) and `RemoteSqliteD1` adapter (`src/remote-db.ts`) backed by `REMOTE_DB_URL` and `REMOTE_DB_TOKEN`, migrating live production SQLite onto GCP VM `hybris-web3` (`https://drdb.34-81-122-27.sslip.io`) with daily `VACUUM INTO` hot backups to eliminate Cloudflare D1 daily row-read quota lockouts.
