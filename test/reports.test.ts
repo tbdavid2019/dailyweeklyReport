@@ -442,3 +442,23 @@ test('a receipt failure rolls back only its own intent and a replay resumes the 
   assert.equal(leave.minutes, 180);
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+test('email quote stripping removes Gmail zh-Hant attribution headers before calling the LLM', async t => {
+  const { db, env, employee } = fixtures(t);
+  setClock(t, '2026-12-08T02:00:00Z');
+  const fetch = model(t, [{ kind: 'report', dateText: null, summary: 'EDPM-304 refactor', usePrevious: false }]);
+  const text = [
+    'EDPM-304 refactor',
+    '',
+    'GLsoft | Daily Report Agents <report@reports.afpicapital.com> 於 2026年12月8日週二 上午9:35寫道：',
+    '> quoted content',
+  ].join('\n');
+  const [result] = await applyIntents(env, employee, {
+    requestId: 'gmail-zh-hant-quote', replyDate: '2026-12-07', receivedAt: '2026-12-08T02:00:00Z', text,
+  }, 'email');
+  assert.equal(result.status, 'saved');
+  assert.equal(result.date, '2026-12-07');
+  const payload = JSON.parse(String(fetch.mock.calls[0].arguments[1]?.body));
+  assert.deepEqual(JSON.parse(payload.messages[1].content), { text: 'EDPM-304 refactor' });
+  assert.equal(db.prepare("SELECT summary_content FROM reports WHERE report_date = '2026-12-07'").get()?.summary_content, 'EDPM-304 refactor');
+});

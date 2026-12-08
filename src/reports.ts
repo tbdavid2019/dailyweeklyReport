@@ -547,7 +547,7 @@ function resolveDate(expression: string, text: string, anchor: string): string |
 }
 
 function currentMessage(text: string): string {
-  return text.split(/^(?:--\s*$|On .+wrote:\s*$|在.+寫道[：:]\s*$|\s*-{2,}\s*(?:Original Message|Forwarded message|原始郵件)\s*-{2,}\s*$)/im, 1)[0]
+  return text.split(/^(?:--\s*$|On .+wrote:\s*$|(?:在.+|.+於.+)寫道[：:]\s*$|\s*-{2,}\s*(?:Original Message|Forwarded message|原始郵件)\s*-{2,}\s*$)/im, 1)[0]
     .replace(/^>.*(?:\r?\n|$)/gm, '').trim();
 }
 

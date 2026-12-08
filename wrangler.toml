@@ -22,6 +22,7 @@ database_id = "43a84a64-8b7a-4f3f-8ce1-f483a4bdda0c"
 [vars]
 APP_TIMEZONE = "Asia/Taipei"
 APP_BASE_URL = "https://daily-report-agent.gl-info.workers.dev"
+LLM_BASE_URL = "https://llm.glsoft.ai/v1"
 LLM_TIMEOUT_MS = "30000"
 CALENDAR_DATASET_ID = "14718"
 REMINDERS_ENABLED = "true"
